@@ -1,15 +1,303 @@
-# description
-I want to build a typescript library for building SQL statements, if a fluid style.
+# fluent-sql
 
+A TypeScript library for building SQL statements in a fluent, type-safe style.
+
+> **Original concept (verbatim):**
+> I want to build a typescript library for building SQL statements, if a fluid style.
+>
+> ```ts
+> let query = users.select(Users.star).where(users.id.eq(10)).left_join(user-types).on(user-types.id, users.type_id);
+> ```
+> where users is an instance of SqlTable and users.id is an instance of SqlCol, user-types(SqlTable) and user-types.id(SqlCol) and so forth.
+>
+> query is an instance of SqlQuery where I could add to to the where clause and create a new SqlQuery or add a join or even more items.
+>
+> like `new-query = query.select(user-types.name).left_join(address).on(address.user_id, users.id).select(address.line1)` adds the address table to the new query join on the fields and selecting the new fields
+>
+> I want it to support all the SQL functions for data like MIN, MAX, sub-queries, allows for HAVING and GROUP BY, etc as well.
+>
+> *(Note: the original examples use invalid identifiers `user-types` / `new-query` and mixed casing `Users.star` vs `users`; these are corrected below.)*
+
+## Goals
+
+- Fluent, chainable API for constructing SQL **SELECT** statements.
+- **Immutable** queries: every builder call returns a new query and never mutates the original.
+- **Parameterized** output (`{ sql, params }`) that is safe from injection.
+- **Type-inferred result rows** from the columns/expressions passed to `select`.
+- **Postgres-first**, with a dialect seam so other dialects can be added later.
+
+## Non-goals (v1)
+
+- `INSERT` / `UPDATE` / `DELETE` / DDL (table creation, migrations).
+- Executing queries against a database (no connection/pool management).
+- Multi-dialect support on day one (only a dialect interface to allow it later).
+- Full ORM features: relations, lazy loading, result mapping/casting.
+
+## Confirmed decisions
+
+| Area | Decision |
+| --- | --- |
+| Statement scope | SELECT-first (joins, `GROUP BY`, `HAVING`, subqueries, set operations) |
+| Method casing | camelCase (`leftJoin`, `groupBy`, `orderBy`) |
+| Builder behavior | Immutable; every call returns a new `SqlQuery` |
+| Output | `toSql(): { sql: string; params: unknown[] }` |
+| Table definition | `table()` factory with typed `col<T>()` columns and `.star` |
+| Result typing | Type-level row inference from `select(...)` |
+| Dialect | Postgres-first, with a dialect seam |
+| Query entry | `users.select(...)` with an implicit `FROM` |
+| Repeated `where` | AND-accumulate |
+| Identifier quoting | Always quote (`"users"."id"`) |
+| v1 features | Subqueries, raw SQL, set operations, CTEs, window functions, aggregates + `GROUP BY` |
+| Table aliasing | Supported: `users.as("u")` for self-joins and disambiguation |
+| Validation timing | Build-time (throw on the offending builder call) |
+| Query execution | Out of scope (pure builder, no DB coupling) |
+| Column naming | Auto snake_case from the property key (`userId` → `"user_id"`), overridable |
+| Select merging | Repeated `select()` accumulates; `table.star` expands to the full row type |
+| Pretty printing | Yes, via a separate `toPrettySql()` |
+| Base class | Drop `BaseObject`; use explicit copy-on-write |
+| Test framework | Vitest |
+| Build & module | tsup, dual ESM + CJS with declarations |
+
+## Schema model
+
+Tables and columns are declared once via factory helpers. Column names are snake_cased from the property keys and can be overridden.
+
+```ts
+const users = table("users", {
+  id: col<number>(),
+  name: col<string>(),
+  typeId: col<number>(),
+});
+
+const userTypes = table("user_types", {
+  id: col<number>(),
+  name: col<string>(),
+});
+
+const addresses = table("addresses", {
+  userId: col<number>(),
+  line1: col<string>(),
+});
 ```
-let query = users.select(Users.star).where(users.id.eq(10)).left_join(user-types).on(user-types.id, users.type_id);
+
+Rules:
+
+- `table(name, columns)` returns a `SqlTable<Row>` where `Row` is inferred from the column declarations.
+- Each column is a `SqlCol<T>` exposing comparison/operator methods.
+- `table.star` is a special selector that represents `table.*` and yields the full `Row` type.
+- Column SQL name is derived from the property key by converting camelCase to snake_case (`typeId` → `"type_id"`, `userId` → `"user_id"`, `line1` → `"line1"`). An explicit name overrides it: `col<number>("legacy_id")`.
+- A table also acts as the entry point for a query (see "Query entry").
+- Tables support aliasing for self-joins and disambiguation: `users.as("manager")` returns an aliased table whose columns still render against the alias.
+
+## Query builder API
+
+### Query entry
+
+A query starts from a table, which becomes the implicit `FROM`:
+
+```ts
+const query = users
+  .select(users.star)
+  .where(users.id.eq(10))
+  .leftJoin(userTypes).on(userTypes.id, users.typeId);
 ```
-where users is an instance of SqlTable and users.id is an instance of SqlCol, user-types(SqlTable) and user-types.id(SqlCol) and so forth.
 
-query is an instance of SqlQuery where I could add to to the where clause and create a new SqlQuery or add a join or even more items. 
+Only the implicit-`FROM` form is supported in v1; `select().from(...)` is not part of the API.
 
-like `new-query = query.select(user-types.name).left_join(address).on(address.user_id, users.id).select(address.line1)` adds the address table to the new query join on the fields and selecting the new fields
+### Selection
 
-I want it to support all the SQL functions for data like MIN, MAX, sub-queries, allows for HAVING and GROUP BY, etc as well.
+- `select(...cols)` appends columns/expressions to the `SELECT` list and returns a new query.
+- `select()` can be called multiple times; selections accumulate.
+- `select(table.star)` selects every column of that table.
+- Each selected item may be aliased with `.as("alias")`; aliases feed into the inferred row type.
 
+```ts
+const q = users.select(users.id, users.name);
+// SqlQuery<{ id: number; name: string }>
+```
 
+### Filtering
+
+- `where(condition)` appends a predicate (combined with `AND`).
+- `and(condition)` / `or(condition)` for explicit boolean composition.
+- Repeated `where` calls accumulate with `AND`.
+
+### Joins
+
+- `innerJoin(table)`, `leftJoin(table)`, `rightJoin(table)`, `fullJoin(table)`, `crossJoin(table)`.
+- `on(leftCol, rightCol)` takes two columns and emits `left = right`.
+- `using(col)` joins on a shared column name (Postgres).
+- A join must be completed with `on` or `using` before further clauses.
+
+### Grouping & aggregates
+
+- `groupBy(...cols)`.
+- `having(condition)`.
+- Aggregates: `count`, `countDistinct`, `min`, `max`, `sum`, `avg`.
+
+### Ordering & pagination
+
+- `orderBy(col, "asc" | "desc")`, with optional null ordering (`nullsFirst` / `nullsLast`).
+- `limit(n)`, `offset(n)`.
+
+### Deduplication
+
+- `distinct()` and `distinctOn(...cols)` (Postgres).
+
+### Subqueries
+
+- A query can be aliased and used as a table in `FROM`/join: `query.as("recent")`.
+- Scalar subqueries in the select list.
+- `col.in(query)` / `col.in(values)` for `IN` predicates.
+- `exists(query)` / `notExists(query)`.
+
+### Set operations
+
+- `union(query)`, `unionAll(query)`, `intersect(query)`, `except(query)`.
+
+### CTEs
+
+- `with("name", query)` for `WITH` clauses.
+
+### Window functions
+
+- `over(...)`, `partitionBy(...)`.
+
+### Raw escape hatch
+
+- `raw(text, ...values)` with `?` placeholders for quick escape hatches.
+- A tagged-template `sql\`...\`` helper that interpolates expressions as identifiers/SQL and plain values as bound parameters.
+
+## Conditions & operators
+
+Column comparison methods on `SqlCol<T>`:
+
+| Method | SQL |
+| --- | --- |
+| `eq(v)` / `neq(v)` | `=`, `<>` |
+| `gt(v)` / `gte(v)` / `lt(v)` / `lte(v)` | `>`, `>=`, `<`, `<=` |
+| `like(v)` / `ilike(v)` | `LIKE`, `ILIKE` |
+| `in(values \| query)` / `notIn(...)` | `IN`, `NOT IN` |
+| `between(a, b)` | `BETWEEN` |
+| `isNull()` / `isNotNull()` | `IS NULL`, `IS NOT NULL` |
+
+Rules:
+
+- If the right-hand side is a `SqlCol`, it is rendered as an identifier; otherwise it is bound as a parameter.
+- Boolean composition uses standalone helpers: `and(a, b)`, `or(a, b)`, `not(a)`, with correct parenthesization/precedence.
+- Conditions from repeated `where` calls are joined with `AND`.
+- Subquery predicates use standalone helpers: `exists(query)` / `notExists(query)`.
+
+## Expressions & functions
+
+- Arithmetic: `+`, `-`, `*`, `/` between columns/literals.
+- Aliasing: `.as("alias")` on any expression.
+- Aggregates are standalone functions: `count(expr?)`, `countDistinct(expr)`, `min(expr)`, `max(expr)`, `sum(expr)`, `avg(expr)`.
+- Other functions: `coalesce`, `case`/`when`/`then`/`else`, `cast`, `concat`, string/date helpers (expand as needed).
+- `orderBy` takes an explicit direction: `orderBy(col, "asc" | "desc")` (default `"asc"`), with optional null ordering.
+
+## Immutability
+
+- Every builder method returns a **new** `SqlQuery`; the original is never modified.
+- Reusing a base query must not leak state:
+
+```ts
+const base = users.select(users.id);
+const a = base.where(users.id.eq(1));
+const b = base.where(users.id.eq(2)); // independent of `a`
+```
+
+- Internal cloning must be structural/explicit (copy-on-write), not a deep clone of arbitrary objects.
+
+## Rendering & parameters
+
+- `toSql()` returns `{ sql, params }`.
+- Postgres placeholders: `$1`, `$2`, ... in order of first appearance.
+- Identifiers are quoted with `"`.
+- No inlined literals in `toSql()`.
+- A separate `toPrettySql()` returns the same statement formatted across multiple indented lines, for debugging.
+
+Example:
+
+```ts
+query.toSql();
+// {
+//   sql: 'select "users".* from "users" ' +
+//        'left join "user_types" on "user_types"."id" = "users"."type_id" ' +
+//        'where "users"."id" = $1',
+//   params: [10],
+// }
+```
+
+### Dialect seam
+
+- A `Dialect` interface abstracts identifier quoting, placeholder formatting, and dialect-specific syntax (e.g. `LIMIT` vs `TOP`, `ILIKE`).
+- v1 ships a `postgres` dialect; the interface leaves room for MySQL/SQLite/MSSQL later.
+
+## Typing
+
+- `table()` infers `Row` from column types.
+- `select(...)` accumulates selected expressions into the query's row type; repeated `select()` calls merge into one row type.
+- `select(table.star)` expands to the table's full `Row` type.
+- `toSql()` does not depend on row type.
+- Aliased items use the alias as the key in the inferred row; aliased subqueries/joins contribute their projected columns.
+
+```ts
+const q = users
+  .select(users.id, users.name)
+  .leftJoin(addresses).on(addresses.userId, users.id)
+  .select(addresses.line1);
+
+// Desired: SqlQuery<{ id: number; name: string; line1: string | null }>
+```
+
+## Error handling & validation
+
+Invalid queries throw **at build time**, on the offending builder call:
+
+- Joining without completing `on`/`using` before the next clause.
+- Missing `FROM`/selection, unknown column, ambiguous column, empty `IN` list.
+- Errors use a dedicated `SqlBuildError` (or subclass) with a descriptive message.
+
+## Project & tooling
+
+- **Package name:** `fluent-sql`.
+- **License:** MIT.
+- **Tests:** Vitest.
+- **Build:** tsup, emitting dual ESM + CJS with `.d.ts` declarations.
+- **Lint/format:** Biome (single tool, minimal config).
+- **CI:** GitHub Actions running typecheck, tests, and build on push/PR.
+- **Base class:** `base-object.ts` (`BaseObject` / deep-clone) is dropped; builders use explicit copy-on-write.
+
+## Open questions
+
+### Resolved
+
+- [x] Statement scope → SELECT-first.
+- [x] Method casing → camelCase.
+- [x] Builder behavior → immutable.
+- [x] Output shape → `{ sql, params }`.
+- [x] Table definition → `table()` factory + `col<T>()` + `.star`.
+- [x] Result typing → type inference.
+- [x] Dialect → Postgres-first with a dialect seam.
+- [x] Query entry → implicit `FROM` via `users.select(...)`.
+- [x] Repeated `where` → AND-accumulate.
+- [x] Identifier quoting → always quote.
+- [x] v1 features → subqueries, raw SQL, set operations, CTEs, window functions, aggregates + `GROUP BY`.
+- [x] Table aliasing → `users.as("u")` in v1.
+- [x] Validation timing → build-time.
+- [x] Query execution → out of scope.
+- [x] Column naming → auto snake_case with explicit override.
+- [x] Select merging → accumulate; `star` expands.
+- [x] Pretty printing → separate `toPrettySql()`.
+- [x] Base class → drop `BaseObject`, use copy-on-write.
+- [x] Test framework → Vitest.
+- [x] Build & module → tsup, dual ESM + CJS.
+- [x] Package name → `fluent-sql`.
+- [x] License → MIT.
+- [x] Lint/format → Biome.
+- [x] CI → GitHub Actions.
+
+### To decide
+
+_None remaining — the spec is ready for implementation._

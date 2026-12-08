@@ -1,0 +1,60 @@
+import { BoundValue, CallbackExpression, SqlExpression, SqlText } from "./expression";
+import type { SqlExpression as Expression, SqlNode } from "./expression";
+
+class RawExpression<T> extends CallbackExpression<T> {
+  constructor(parts: readonly SqlNode[]) {
+    super((ctx) => parts.map((part) => part.render(ctx)).join(""));
+  }
+}
+
+/**
+ * Tagged-template escape hatch. Expressions interpolate as SQL; plain values
+ * are bound as parameters.
+ *
+ * ```ts
+ * sql`lower(${users.name}) = ${"jeff"}`
+ * ```
+ */
+export function sql<T = unknown>(
+  strings: TemplateStringsArray,
+  ...values: unknown[]
+): Expression<T> {
+  const parts: SqlNode[] = [];
+
+  strings.forEach((text, index) => {
+    if (text) {
+      parts.push(new SqlText(text));
+    }
+    if (index < values.length) {
+      const value = values[index];
+      parts.push(value instanceof SqlExpression ? value : new BoundValue(value));
+    }
+  });
+
+  return new RawExpression<T>(parts);
+}
+
+/**
+ * Positional escape hatch using `?` placeholders.
+ *
+ * ```ts
+ * raw("lower(name) = ?", "jeff")
+ * ```
+ */
+export function raw<T = unknown>(text: string, ...values: unknown[]): Expression<T> {
+  const parts: SqlNode[] = [];
+  let start = 0;
+  let valueIndex = 0;
+
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === "?" && valueIndex < values.length) {
+      parts.push(new SqlText(text.slice(start, index)));
+      parts.push(new BoundValue(values[valueIndex]));
+      valueIndex += 1;
+      start = index + 1;
+    }
+  }
+
+  parts.push(new SqlText(text.slice(start)));
+  return new RawExpression<T>(parts);
+}
