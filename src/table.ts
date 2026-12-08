@@ -1,3 +1,4 @@
+import { SqlBuildError } from "./errors";
 import { SqlExpression, StarSelector } from "./expression";
 import type { RenderContext, SqlCondition, SqlNode, TableSource } from "./expression";
 import { SqlQuery } from "./query";
@@ -157,6 +158,9 @@ export class SqlTable<Row = Record<string, unknown>> implements TableSource {
   }
 
   as(alias: string): this {
+    if (alias.trim() === "") {
+      throw new SqlBuildError("alias must not be empty");
+    }
     const clone = new SqlTable<Row>(this.#name, alias);
     for (const [key, column] of this.#columns) {
       const rebound = new SqlCol<unknown, string>(clone, column.name, key);

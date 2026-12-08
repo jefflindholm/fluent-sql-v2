@@ -36,11 +36,52 @@ describe("SqlQuery", () => {
     });
   });
 
+  it("supports aliased tables in self-joins", () => {
+    const employees = table("employees", {
+      id: col<number>(),
+      managerId: col<number>(),
+      name: col<string>(),
+    });
+    const manager = employees.as("manager");
+
+    const query = employees
+      .select(employees.name, manager.name.as("manager_name"))
+      .leftJoin(manager)
+      .on(manager.id, employees.managerId);
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select "employees"."name", "manager"."name" as "manager_name" ' +
+        'from "employees" left join "employees" as "manager" ' +
+        'on "manager"."id" = "employees"."manager_id"',
+      params: [],
+    });
+  });
+
+  it("aliases aggregate expressions", () => {
+    const query = users.select(count(users.id).as("total"));
+
+    expect(query.toSql().sql).toBe('select count("users"."id") as "total" from "users"');
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{ total: number }>();
+  });
+
+  it("aliases subqueries as table sources", () => {
+    const recent = users.select(users.id).where(users.id.gt(0)).as("recent");
+
+    const query = users.select(users.id).innerJoin(recent).on(users.id, users.id);
+
+    expect(query.toSql().sql).toBe(
+      'select "users"."id" from "users" inner join ' +
+        '(select "users"."id" from "users" where "users"."id" > $1) as "recent" ' +
+        'on "users"."id" = "users"."id"',
+    );
+  });
+
   it("supports multiple select() calls", () => {
     const query = users.select(users.id).select(users.name);
 
     expect(query.toSql().sql).toBe('select "users"."id", "users"."name" from "users"');
-    expectTypeOf<RowOfQuery<typeof query>>().toMatchTypeOf<{
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{
       id: number;
       name: string;
     }>();

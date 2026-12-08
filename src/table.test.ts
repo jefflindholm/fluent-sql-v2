@@ -1,5 +1,7 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
+import { SqlBuildError } from "./errors";
 import type { SqlQuery } from "./query";
+import type { SqlCol } from "./table";
 import { col, table } from "./table";
 
 type RowOfQuery<Q> = Q extends SqlQuery<infer R> ? R : never;
@@ -40,9 +42,29 @@ describe("table()", () => {
     });
   });
 
+  it("renders column aliases", () => {
+    const query = users.select(users.name.as("userName"), users.typeId.as("type"));
+
+    expect(query.toSql().sql).toBe(
+      'select "users"."name" as "userName", "users"."type_id" as "type" from "users"',
+    );
+  });
+
+  it("preserves column types on aliased tables", () => {
+    const u = users.as("u");
+
+    expectTypeOf(u.id).toEqualTypeOf<SqlCol<number, "id">>();
+    expectTypeOf(u.typeId).toEqualTypeOf<SqlCol<number, "type_id">>();
+  });
+
+  it("rejects empty aliases", () => {
+    expect(() => users.name.as("")).toThrow(SqlBuildError);
+    expect(() => users.as(" ")).toThrow(SqlBuildError);
+  });
+
   it("infers rows from selected columns", () => {
     const query = users.select(users.id, users.name);
-    expectTypeOf<RowOfQuery<typeof query>>().toMatchTypeOf<{
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{
       id: number;
       name: string;
     }>();
@@ -50,7 +72,7 @@ describe("table()", () => {
 
   it("infers snake_case keys for star selections", () => {
     const query = users.select(users.star);
-    expectTypeOf<RowOfQuery<typeof query>>().toMatchTypeOf<{
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{
       id: number;
       name: string;
       type_id: number;
@@ -59,6 +81,6 @@ describe("table()", () => {
 
   it("infers alias keys", () => {
     const query = users.select(users.name.as("userName"));
-    expectTypeOf<RowOfQuery<typeof query>>().toMatchTypeOf<{ userName: string }>();
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{ userName: string }>();
   });
 });

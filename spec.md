@@ -116,6 +116,14 @@ const q = users.select(users.id, users.name);
 // SqlQuery<{ id: number; name: string }>
 ```
 
+### Aliasing
+
+- Columns and expressions use `.as("alias")`: `users.name.as("userName")` renders `"users"."name" as "userName"` and infers `{ userName: string }`.
+- Aggregates alias the same way: `count(users.id).as("total")`.
+- Tables use `.as("alias")`: `users.as("u")` renders `from "users" as "u"`, and its columns render as `"u"."id"`. The aliased table keeps the original column types, so it works for self-joins.
+- Queries used as table sources alias via `query.as("recent")`.
+- Aliases must be non-empty; an empty alias throws `SqlBuildError` at build time.
+
 ### Filtering
 
 - `where(condition)` appends a predicate (combined with `AND`).

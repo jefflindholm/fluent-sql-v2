@@ -46,6 +46,9 @@ export abstract class SqlExpression<T = unknown, Alias extends string | undefine
   abstract render(ctx: RenderContext): string;
 
   as<A extends string>(alias: A): SqlExpression<T, A> {
+    if (alias.trim() === "") {
+      throw new SqlBuildError("alias must not be empty");
+    }
     return new AliasedExpression<T, A>(this, alias);
   }
 
