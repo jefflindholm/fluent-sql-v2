@@ -40,7 +40,7 @@ A TypeScript library for building SQL statements in a fluent, type-safe style.
 | Statement scope | SELECT-first (joins, `GROUP BY`, `HAVING`, subqueries, set operations) |
 | Method casing | camelCase (`leftJoin`, `groupBy`, `orderBy`) |
 | Builder behavior | Immutable; every call returns a new `SqlQuery` |
-| Output | `toSql(): { sql: string; params: unknown[] }` |
+| Output | `toSql(): { sql: string; params: Record<string, unknown> }` |
 | Table definition | `table()` factory with typed `col<T>()` columns and `.star` |
 | Result typing | Type-level row inference from `select(...)` |
 | Dialect | Postgres-first, with a dialect seam |
@@ -87,6 +87,7 @@ Rules:
 - `table.star` is a special selector that represents `table.*` and yields the full `Row` type.
 - Column SQL name is derived from the property key by converting camelCase to snake_case (`typeId` → `"type_id"`, `userId` → `"user_id"`, `line1` → `"line1"`). An explicit name overrides it: `col<number>("legacy_id")`.
 - A table also acts as the entry point for a query (see "Query entry").
+- `table.columns()` and `table.star.columns()` return the table's columns in display order: id-style columns (`id`, `<table>id`, or snake-cased `<table>_id`) first, then all remaining columns alphabetically.
 - Tables support aliasing for self-joins and disambiguation: `users.as("manager")` returns an aliased table whose columns still render against the alias.
 
 ## Query builder API
@@ -109,6 +110,7 @@ Only the implicit-`FROM` form is supported in v1; `select().from(...)` is not pa
 - `select(...cols)` appends columns/expressions to the `SELECT` list and returns a new query.
 - `select()` can be called multiple times; selections accumulate.
 - `select(table.star)` selects every column of that table.
+- `removeColumn(col)` removes a selected column. If the selection includes the matching `table.star`, that star expands to the table's columns with the removed column omitted. Throws `SqlBuildError` naming the column when it is not in the selected column list, or when removal would leave no selected columns.
 - Each selected item may be aliased with `.as("alias")`; aliases feed into the inferred row type.
 
 ```ts
@@ -134,18 +136,19 @@ const q = users.select(users.id, users.name);
 
 - `innerJoin(table)`, `leftJoin(table)`, `rightJoin(table)`, `fullJoin(table)`, `crossJoin(table)`.
 - `on(leftCol, rightCol)` takes two columns and emits `left = right`.
-- `using(col)` joins on a shared column name (Postgres).
+- `using(col)` joins on a shared column name (Postgres); it requires at least one column.
+- Cross joins take no `on()`/`using()` condition.
 - A join must be completed with `on` or `using` before further clauses.
 
 ### Grouping & aggregates
 
-- `groupBy(...cols)`.
+- `groupBy(...cols)` (aliases are stripped).
 - `having(condition)`.
 - Aggregates: `count`, `countDistinct`, `min`, `max`, `sum`, `avg`.
 
 ### Ordering & pagination
 
-- `orderBy(col, "asc" | "desc")`, with optional null ordering (`nullsFirst` / `nullsLast`).
+- `orderBy(col, "asc" | "desc")` (aliases are stripped), with optional null ordering (`nullsFirst` / `nullsLast`).
 - `limit(n)`, `offset(n)`.
 
 ### Deduplication
@@ -173,7 +176,7 @@ const q = users.select(users.id, users.name);
 
 ### Raw escape hatch
 
-- `raw(text, ...values)` with `?` placeholders for quick escape hatches.
+- `raw(text, ...values)` with `?` placeholders for quick escape hatches. The number of placeholders must match the number of values.
 - A tagged-template `sql\`...\`` helper that interpolates expressions as identifiers/SQL and plain values as bound parameters.
 
 ## Conditions & operators
@@ -191,7 +194,7 @@ Column comparison methods on `SqlCol<T>`:
 
 Rules:
 
-- If the right-hand side is a `SqlCol`, it is rendered as an identifier; otherwise it is bound as a parameter.
+- If the right-hand side is a `SqlCol`, it is rendered as an identifier; if it is a query, it renders as a parenthesized scalar subquery; otherwise it is bound as a named parameter (e.g. `:users_id`).
 - Boolean composition uses standalone helpers: `and(a, b)`, `or(a, b)`, `not(a)`, with correct parenthesization/precedence.
 - Conditions from repeated `where` calls are joined with `AND`.
 - Subquery predicates use standalone helpers: `exists(query)` / `notExists(query)`.
@@ -220,7 +223,9 @@ const b = base.where(users.id.eq(2)); // independent of `a`
 ## Rendering & parameters
 
 - `toSql()` returns `{ sql, params }`.
-- Postgres placeholders: `$1`, `$2`, ... in order of first appearance.
+- `toCountSql()` returns the same `{ sql, params }` shape for counting result rows. Simple queries render `select count(*)` with the same joins and `WHERE` (ignoring `ORDER BY`); queries using `distinct`, `group by`, `having`, `limit`, or `offset` wrap the full statement: `select count(*) from (<sql>) as "count"`.
+- Postgres placeholders are named: `:name`, `:name_2`, ... Names come from the compared column (`"users"."id" = :users_id`); aliased tables use their alias (`:u_id`). Binds with no column context fall back to `:p1`, `:p2`, ... Repeated names get a numeric suffix so every placeholder is unique.
+- `params` is an object keyed by placeholder name: `{ users_id: 10 }`.
 - Identifiers are quoted with `"`.
 - No inlined literals in `toSql()`.
 - A separate `toPrettySql()` returns the same statement formatted across multiple indented lines, for debugging.
@@ -232,14 +237,14 @@ query.toSql();
 // {
 //   sql: 'select "users".* from "users" ' +
 //        'left join "user_types" on "user_types"."id" = "users"."type_id" ' +
-//        'where "users"."id" = $1',
-//   params: [10],
+//        'where "users"."id" = :users_id',
+//   params: { users_id: 10 },
 // }
 ```
 
 ### Dialect seam
 
-- A `Dialect` interface abstracts identifier quoting, placeholder formatting, and dialect-specific syntax (e.g. `LIMIT` vs `TOP`, `ILIKE`).
+- A `Dialect` interface abstracts identifier quoting, placeholder naming/formatting, and dialect-specific syntax (e.g. `LIMIT` vs `TOP`, `ILIKE`).
 - v1 ships a `postgres` dialect; the interface leaves room for MySQL/SQLite/MSSQL later.
 
 ## Typing
@@ -276,6 +281,22 @@ Invalid queries throw **at build time**, on the offending builder call:
 - **Lint/format:** Biome (single tool, minimal config).
 - **CI:** GitHub Actions running typecheck, tests, and build on push/PR.
 - **Base class:** `base-object.ts` (`BaseObject` / deep-clone) is dropped; builders use explicit copy-on-write.
+
+## Roadmap
+
+Order of work after the v1 core:
+
+1. **Correctness fixes**
+   - [x] `crossJoin` must not require `on()`/`using()`, and `on()`/`using()` must reject cross joins.
+   - [x] A subquery on the right-hand side of a comparison must render `(select ...)`, not bind the query object.
+   - [x] `GROUP BY`/`ORDER BY` must strip aliases (no `AS` inside those clauses).
+   - [x] `using()` must reject an empty column list.
+   - [x] `raw()` must validate that every `?` has a matching value and vice versa.
+2. **Finish spec v1**: set operations, CTEs, window functions, `distinctOn`, `toPrettySql`.
+3. **Subquery ergonomics**: scalar subqueries in `SELECT`, scalar comparison typing, projected columns on `SubquerySource`.
+4. **Expression library**: arithmetic, `CASE`, string/date functions, `ANY`/`ALL`, `NULLIF`/`GREATEST`/`LEAST`.
+5. **Typing**: outer-join nullability (`| null`), overlapping `star` keys.
+6. **Second dialect**: SQLite or MySQL; extend the dialect seam for clause syntax.
 
 ## Open questions
 

@@ -2,8 +2,8 @@ import { comparison } from "./conditions";
 import { postgres } from "./dialect";
 import type { Dialect } from "./dialect";
 import { SqlBuildError } from "./errors";
-import { RenderContext } from "./expression";
-import type { SqlExpression, SqlNode, TableSource } from "./expression";
+import { RenderContext, StarSelector, isColumn, unwrapAlias } from "./expression";
+import type { AnyExpression, SqlExpression, SqlNode, TableSource } from "./expression";
 import type { RowFromItems, SelectItem, SqlCol } from "./table";
 
 type EmptyRow = Record<never, never>;
@@ -61,7 +61,7 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
 
   private assertComplete(): void {
     const last = this.state.joins[this.state.joins.length - 1];
-    if (last && !last.on && !last.using) {
+    if (last && last.kind !== "cross" && !last.on && !last.using) {
       throw new SqlBuildError("join requires on() or using() before adding another clause");
     }
   }
@@ -73,6 +73,47 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
     return this.clone<Row & RowFromItems<Items>>({
       selects: [...this.state.selects, ...items],
     });
+  }
+
+  /**
+   * Removes a column from the selection. A matching `table.star` is expanded
+   * into the table's columns with the removed column omitted. Throws when the
+   * column is not part of the current selection.
+   */
+  removeColumn<Name extends string, T>(column: SqlCol<T, Name>): SqlQuery<Omit<Row, Name>> {
+    this.assertComplete();
+
+    const selects: SelectItem[] = [];
+    let removed = false;
+
+    for (const item of this.state.selects) {
+      if (item instanceof StarSelector && item.table === column.table) {
+        const columns = item.columns();
+        if (!columns.some((candidate) => candidate.name === column.name)) {
+          throw new SqlBuildError(`column "${column.name}" is not in the selected column list`);
+        }
+        selects.push(...columns.filter((candidate) => candidate.name !== column.name));
+        removed = true;
+        continue;
+      }
+
+      const inner = unwrapAlias(item);
+      if (isColumn(inner) && inner.table === column.table && inner.name === column.name) {
+        removed = true;
+        continue;
+      }
+
+      selects.push(item);
+    }
+
+    if (!removed) {
+      throw new SqlBuildError(`column "${column.name}" is not in the selected column list`);
+    }
+    if (selects.length === 0) {
+      throw new SqlBuildError("removeColumn() would leave no selected columns");
+    }
+
+    return this.clone<Omit<Row, Name>>({ selects });
   }
 
   where(condition: SqlNode): SqlQuery<Row> {
@@ -111,6 +152,9 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
     if (!last) {
       throw new SqlBuildError("on() must follow a join");
     }
+    if (last.kind === "cross") {
+      throw new SqlBuildError("cross join does not take an on() or using() condition");
+    }
     if (last.on || last.using) {
       throw new SqlBuildError("join already has an on() or using() condition");
     }
@@ -124,6 +168,12 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
     if (!last) {
       throw new SqlBuildError("using() must follow a join");
     }
+    if (last.kind === "cross") {
+      throw new SqlBuildError("cross join does not take an on() or using() condition");
+    }
+    if (columns.length === 0) {
+      throw new SqlBuildError("using() requires at least one column");
+    }
     if (last.on || last.using) {
       throw new SqlBuildError("join already has an on() or using() condition");
     }
@@ -132,9 +182,9 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
     return this.clone({ joins });
   }
 
-  groupBy(...expressions: SqlExpression<unknown>[]): SqlQuery<Row> {
+  groupBy(...expressions: AnyExpression[]): SqlQuery<Row> {
     this.assertComplete();
-    return this.clone({ groups: [...this.state.groups, ...expressions] });
+    return this.clone({ groups: [...this.state.groups, ...expressions.map(unwrapAlias)] });
   }
 
   having(condition: SqlNode): SqlQuery<Row> {
@@ -143,13 +193,13 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
   }
 
   orderBy(
-    expression: SqlExpression<unknown>,
+    expression: AnyExpression,
     direction: "asc" | "desc" = "asc",
     nulls?: "first" | "last",
   ): SqlQuery<Row> {
     this.assertComplete();
     return this.clone({
-      orders: [...this.state.orders, { expression, direction, nulls }],
+      orders: [...this.state.orders, { expression: unwrapAlias(expression), direction, nulls }],
     });
   }
 
@@ -220,10 +270,46 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
     return parts.join(" ");
   }
 
-  toSql(dialect: Dialect = postgres): { sql: string; params: unknown[] } {
+  toSql(dialect: Dialect = postgres): { sql: string; params: Record<string, unknown> } {
     const ctx = new RenderContext(dialect);
     const sql = this.render(ctx);
     return { sql, params: ctx.params };
+  }
+
+  /**
+   * Renders a `count(*)` query for the rows this query would return.
+   * Simple queries keep the joins/`WHERE`; queries with `distinct`, grouping,
+   * `having`, `limit`, or `offset` are counted through a subquery.
+   */
+  toCountSql(dialect: Dialect = postgres): { sql: string; params: Record<string, unknown> } {
+    const ctx = new RenderContext(dialect);
+    const sql = this.renderCount(ctx);
+    return { sql, params: ctx.params };
+  }
+
+  private renderCount(ctx: RenderContext): string {
+    this.assertComplete();
+
+    if (
+      this.state.distinct ||
+      this.state.groups.length > 0 ||
+      this.state.havings.length > 0 ||
+      this.state.limit !== undefined ||
+      this.state.offset !== undefined
+    ) {
+      return `select count(*) from (${this.render(ctx)}) as ${ctx.quote("count")}`;
+    }
+
+    const parts = ["select count(*)", `from ${this.state.from.renderSource(ctx)}`];
+
+    for (const join of this.state.joins) {
+      parts.push(renderJoin(ctx, join));
+    }
+    if (this.state.wheres.length > 0) {
+      parts.push(`where ${renderAll(ctx, this.state.wheres, " and ")}`);
+    }
+
+    return parts.join(" ");
   }
 }
 
@@ -238,6 +324,10 @@ export class SubquerySource implements TableSource {
     return ctx.quote(this.alias);
   }
 
+  referenceName(): string {
+    return this.alias;
+  }
+
   renderSource(ctx: RenderContext): string {
     return `(${this.query.render(ctx)}) as ${ctx.quote(this.alias)}`;
   }
@@ -245,6 +335,12 @@ export class SubquerySource implements TableSource {
 
 function renderJoin(ctx: RenderContext, join: JoinClause): string {
   const head = `${join.kind} join ${join.table.renderSource(ctx)}`;
+  if (join.kind === "cross") {
+    if (join.on || join.using) {
+      throw new SqlBuildError("cross join does not take an on() or using() condition");
+    }
+    return head;
+  }
   if (join.on) {
     return `${head} on ${join.on.render(ctx)}`;
   }

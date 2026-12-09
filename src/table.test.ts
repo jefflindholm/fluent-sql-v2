@@ -27,8 +27,8 @@ describe("table()", () => {
     const query = users.select(users.star).where(users.id.eq(10));
 
     expect(query.toSql()).toEqual({
-      sql: 'select "users".* from "users" where "users"."id" = $1',
-      params: [10],
+      sql: 'select "users".* from "users" where "users"."id" = :users_id',
+      params: { users_id: 10 },
     });
   });
 
@@ -37,8 +37,8 @@ describe("table()", () => {
     const query = u.select(u.star).where(u.id.eq(1));
 
     expect(query.toSql()).toEqual({
-      sql: 'select "u".* from "users" as "u" where "u"."id" = $1',
-      params: [1],
+      sql: 'select "u".* from "users" as "u" where "u"."id" = :u_id',
+      params: { u_id: 1 },
     });
   });
 
@@ -48,6 +48,44 @@ describe("table()", () => {
     expect(query.toSql().sql).toBe(
       'select "users"."name" as "userName", "users"."type_id" as "type" from "users"',
     );
+  });
+
+  it("orders columns with table id columns first, then alphabetically", () => {
+    const user = table("user", {
+      userId: col<number>(),
+      name: col<string>(),
+      addressId: col<number>(),
+      userTypeId: col<number>(),
+    });
+
+    const expected = ["user_id", "address_id", "name", "user_type_id"];
+
+    expect(user.columns().map((column) => column.name)).toEqual(expected);
+    expect(user.star.columns().map((column) => column.name)).toEqual(expected);
+    expect(
+      user
+        .as("u")
+        .columns()
+        .map((column) => column.name),
+    ).toEqual(expected);
+  });
+
+  it("recognizes bare and compact table id columns", () => {
+    const widget = table("widget", {
+      name: col<string>(),
+      widgetid: col<number>(),
+      code: col<string>(),
+    });
+
+    expect(widget.columns().map((column) => column.name)).toEqual(["widgetid", "code", "name"]);
+
+    const gadget = table("gadget", {
+      name: col<string>(),
+      code: col<string>(),
+      id: col<number>(),
+    });
+
+    expect(gadget.columns().map((column) => column.name)).toEqual(["id", "code", "name"]);
   });
 
   it("preserves column types on aliased tables", () => {

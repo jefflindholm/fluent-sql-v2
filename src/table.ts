@@ -1,6 +1,6 @@
 import { SqlBuildError } from "./errors";
 import { SqlExpression, StarSelector } from "./expression";
-import type { RenderContext, SqlCondition, SqlNode, TableSource } from "./expression";
+import type { ColumnRef, RenderContext, SqlCondition, SqlNode, TableSource } from "./expression";
 import { SqlQuery } from "./query";
 
 /** A column definition passed to `table()`. `T` is the column's value type. */
@@ -76,6 +76,30 @@ function snakeCase(input: string): string {
   return input.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
 }
 
+/** Orders columns alphabetically, but moves id-style columns for the table first. */
+function orderedColumns(
+  columns: Iterable<SqlCol<unknown, string>>,
+  tableName: string,
+): readonly SqlCol<unknown, string>[] {
+  const snakeTable = snakeCase(tableName);
+  const compactTable = snakeTable.replace(/_/g, "");
+  const idNames = new Set([
+    "id",
+    `${snakeTable}_id`,
+    `${compactTable}id`,
+    `${tableName.toLowerCase()}id`,
+  ]);
+
+  return [...columns].sort((left, right) => {
+    const leftIsId = idNames.has(left.name);
+    const rightIsId = idNames.has(right.name);
+    if (leftIsId !== rightIsId) {
+      return leftIsId ? -1 : 1;
+    }
+    return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+  });
+}
+
 /** A typed column reference. */
 export class SqlCol<T, Name extends string = string> extends SqlExpression<T> {
   declare readonly __colName?: Name;
@@ -92,27 +116,31 @@ export class SqlCol<T, Name extends string = string> extends SqlExpression<T> {
     return `${this.table.qualifiedName(ctx)}.${ctx.quote(this.name)}`;
   }
 
-  override eq(value: T | SqlExpression<unknown>): SqlCondition {
+  override parameterName(): string {
+    return `${this.table.referenceName()}_${this.name}`;
+  }
+
+  override eq(value: T | SqlNode): SqlCondition {
     return super.eq(value);
   }
 
-  override neq(value: T | SqlExpression<unknown>): SqlCondition {
+  override neq(value: T | SqlNode): SqlCondition {
     return super.neq(value);
   }
 
-  override gt(value: T | SqlExpression<unknown>): SqlCondition {
+  override gt(value: T | SqlNode): SqlCondition {
     return super.gt(value);
   }
 
-  override gte(value: T | SqlExpression<unknown>): SqlCondition {
+  override gte(value: T | SqlNode): SqlCondition {
     return super.gte(value);
   }
 
-  override lt(value: T | SqlExpression<unknown>): SqlCondition {
+  override lt(value: T | SqlNode): SqlCondition {
     return super.lt(value);
   }
 
-  override lte(value: T | SqlExpression<unknown>): SqlCondition {
+  override lte(value: T | SqlNode): SqlCondition {
     return super.lte(value);
   }
 
@@ -124,7 +152,7 @@ export class SqlCol<T, Name extends string = string> extends SqlExpression<T> {
     return super.notIn(values);
   }
 
-  override between(lower: T, upper: T): SqlCondition {
+  override between(lower: T | SqlNode, upper: T | SqlNode): SqlCondition {
     return super.between(lower, upper);
   }
 }
@@ -139,11 +167,22 @@ export class SqlTable<Row = Record<string, unknown>> implements TableSource {
   constructor(name: string, alias?: string) {
     this.#name = name;
     this.#alias = alias;
-    this.star = new StarSelector<Row>(this);
+    this.star = new StarSelector<Row>(this, () =>
+      orderedColumns(this.#columns.values(), this.#name),
+    );
+  }
+
+  /** This table's columns in star-expansion order: id columns first, then alphabetical. */
+  columns(): readonly ColumnRef[] {
+    return this.star.columns();
   }
 
   qualifiedName(ctx: RenderContext): string {
     return ctx.quote(this.#alias ?? this.#name);
+  }
+
+  referenceName(): string {
+    return this.#alias ?? this.#name;
   }
 
   renderSource(ctx: RenderContext): string {

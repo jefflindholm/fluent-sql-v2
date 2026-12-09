@@ -1,3 +1,4 @@
+import { SqlBuildError } from "./errors";
 import { BoundValue, CallbackExpression, SqlExpression, SqlText } from "./expression";
 import type { SqlExpression as Expression, SqlNode } from "./expression";
 
@@ -42,6 +43,13 @@ export function sql<T = unknown>(
  * ```
  */
 export function raw<T = unknown>(text: string, ...values: unknown[]): Expression<T> {
+  const placeholders = text.split("?").length - 1;
+  if (placeholders !== values.length) {
+    throw new SqlBuildError(
+      `raw() received ${values.length} value(s) for ${placeholders} placeholder(s)`,
+    );
+  }
+
   const parts: SqlNode[] = [];
   let start = 0;
   let valueIndex = 0;

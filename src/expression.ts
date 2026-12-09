@@ -3,21 +3,51 @@ import { SqlBuildError } from "./errors";
 
 /** Collects bound parameters while rendering a statement. */
 export class RenderContext {
-  readonly params: unknown[] = [];
+  readonly params: Record<string, unknown> = {};
   readonly dialect: Dialect;
+  private readonly names = new Set<string>();
+  private anonymous = 0;
 
   constructor(dialect: Dialect) {
     this.dialect = dialect;
   }
 
-  bind(value: unknown): string {
-    this.params.push(value);
-    return this.dialect.placeholder(this.params.length);
+  /** Binds a value under `name`, or an anonymous `pN` name when none is given. */
+  bind(value: unknown, name?: string): string {
+    const parameter = name ? this.uniqueName(sanitizeName(name)) : this.anonymousName();
+    this.params[parameter] = value;
+    return this.dialect.placeholder(parameter);
   }
 
   quote(identifier: string): string {
     return this.dialect.quoteIdentifier(identifier);
   }
+
+  private uniqueName(base: string): string {
+    let candidate = base;
+    let suffix = 1;
+    while (this.names.has(candidate)) {
+      suffix += 1;
+      candidate = `${base}_${suffix}`;
+    }
+    this.names.add(candidate);
+    return candidate;
+  }
+
+  private anonymousName(): string {
+    let candidate: string;
+    do {
+      this.anonymous += 1;
+      candidate = `p${this.anonymous}`;
+    } while (this.names.has(candidate));
+    this.names.add(candidate);
+    return candidate;
+  }
+}
+
+function sanitizeName(name: string): string {
+  const sanitized = name.replace(/[^A-Za-z0-9_]/g, "_");
+  return /^[A-Za-z_]/.test(sanitized) ? sanitized : `p_${sanitized}`;
 }
 
 /** Anything that can render itself to SQL. */
@@ -27,6 +57,8 @@ export interface SqlNode {
 
 /** A table-like source usable in `FROM` and joins. */
 export interface TableSource {
+  /** Unquoted table name or alias, used for parameter naming. */
+  referenceName(): string;
   /** How the source is referenced in expressions (alias if present, otherwise name). */
   qualifiedName(ctx: RenderContext): string;
   /** How the source appears in `FROM`/`JOIN`, including `AS alias`. */
@@ -44,6 +76,11 @@ export abstract class SqlExpression<T = unknown, Alias extends string | undefine
   declare readonly __exprAlias?: Alias;
 
   abstract render(ctx: RenderContext): string;
+
+  /** Base name for a bound parameter; columns override this with their name. */
+  parameterName(): string | undefined {
+    return undefined;
+  }
 
   as<A extends string>(alias: A): SqlExpression<T, A> {
     if (alias.trim() === "") {
@@ -105,6 +142,9 @@ export abstract class SqlExpression<T = unknown, Alias extends string | undefine
   }
 }
 
+/** Any expression, including aliased ones, for clauses that strip aliases. */
+export type AnyExpression = SqlExpression<unknown, string | undefined>;
+
 export class AliasedExpression<T, A extends string> extends SqlExpression<T, A> {
   constructor(
     private readonly source: SqlNode,
@@ -113,20 +153,55 @@ export class AliasedExpression<T, A extends string> extends SqlExpression<T, A> 
     super();
   }
 
+  get inner(): SqlNode {
+    return this.source;
+  }
+
   render(ctx: RenderContext): string {
     return `${this.source.render(ctx)} as ${ctx.quote(this.alias)}`;
   }
+}
+
+/** Strips `.as(...)` for clauses that cannot contain an alias. */
+export function unwrapAlias(expression: SqlNode): SqlNode {
+  return expression instanceof AliasedExpression ? expression.inner : expression;
+}
+
+/** A named, typed column that can be expanded from `table.star`. */
+export interface ColumnRef extends SqlExpression<unknown> {
+  readonly name: string;
+  readonly key: string;
+  readonly table: TableSource;
 }
 
 /** Renders `<table>.*` and expands to the table's row type when selected. */
 export class StarSelector<Row> {
   declare readonly __starType?: Row;
 
-  constructor(private readonly table: TableSource) {}
+  constructor(
+    readonly table: TableSource,
+    private readonly getColumns: () => readonly ColumnRef[] = () => [],
+  ) {}
+
+  /** The columns this star expands to. */
+  columns(): readonly ColumnRef[] {
+    return this.getColumns();
+  }
 
   render(ctx: RenderContext): string {
     return `${this.table.qualifiedName(ctx)}.*`;
   }
+}
+
+/** Returns true when a node is a named column. */
+export function isColumn(node: SqlNode): node is ColumnRef {
+  const candidate = node as Partial<ColumnRef>;
+  return (
+    node instanceof SqlExpression &&
+    typeof candidate.name === "string" &&
+    typeof candidate.key === "string" &&
+    candidate.table !== undefined
+  );
 }
 
 /** An expression built from a render callback. */
@@ -170,13 +245,22 @@ export function isSqlNode(value: unknown): value is SqlNode {
   );
 }
 
-/** Renders an expression as SQL, or binds a plain value as a parameter. */
-export function renderValue(ctx: RenderContext, value: unknown): string {
-  return value instanceof SqlExpression ? value.render(ctx) : ctx.bind(value);
+/** Renders an expression as SQL, binds a plain value, or wraps a subquery. */
+export function renderValue(ctx: RenderContext, value: unknown, name?: string): string {
+  if (value instanceof SqlExpression) {
+    return value.render(ctx);
+  }
+  if (isSqlNode(value)) {
+    return `(${value.render(ctx)})`;
+  }
+  return ctx.bind(value, name);
 }
 
 export function comparison(left: SqlNode, operator: string, right: unknown): SqlCondition {
-  return new SqlCondition((ctx) => `${left.render(ctx)} ${operator} ${renderValue(ctx, right)}`);
+  const name = parameterName(left);
+  return new SqlCondition(
+    (ctx) => `${left.render(ctx)} ${operator} ${renderValue(ctx, right, name)}`,
+  );
 }
 
 export function isNullComparison(left: SqlNode, negate: boolean): SqlCondition {
@@ -184,9 +268,19 @@ export function isNullComparison(left: SqlNode, negate: boolean): SqlCondition {
 }
 
 export function betweenComparison(left: SqlNode, lower: unknown, upper: unknown): SqlCondition {
+  const name = parameterName(left);
   return new SqlCondition(
-    (ctx) => `${left.render(ctx)} between ${ctx.bind(lower)} and ${ctx.bind(upper)}`,
+    (ctx) =>
+      `${left.render(ctx)} between ${renderValue(ctx, lower, name)} and ${renderValue(
+        ctx,
+        upper,
+        name,
+      )}`,
   );
+}
+
+function parameterName(node: SqlNode): string | undefined {
+  return node instanceof SqlExpression ? node.parameterName() : undefined;
 }
 
 export function inComparison<T>(
@@ -198,11 +292,12 @@ export function inComparison<T>(
     throw new SqlBuildError(`${negate ? "notIn" : "in"}() requires at least one value`);
   }
 
+  const name = parameterName(left);
   return new SqlCondition((ctx) => {
     const keyword = negate ? "not in" : "in";
     const right = isSqlNode(values)
       ? values.render(ctx)
-      : values.map((value) => ctx.bind(value)).join(", ");
+      : values.map((value) => ctx.bind(value, name)).join(", ");
     return `${left.render(ctx)} ${keyword} (${right})`;
   });
 }

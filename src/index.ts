@@ -19,7 +19,7 @@ export {
   SqlExpression,
   StarSelector,
 } from "./expression";
-export type { SqlNode, TableSource } from "./expression";
+export type { AnyExpression, ColumnRef, SqlNode, TableSource } from "./expression";
 export { avg, cast, coalesce, count, countDistinct, max, min, sum } from "./functions";
 export { raw, sql } from "./raw";
 export type {

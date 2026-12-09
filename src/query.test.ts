@@ -19,6 +19,11 @@ const userTypes = table("user_types", {
   name: col<string>(),
 });
 
+const addresses = table("addresses", {
+  userId: col<number>(),
+  line1: col<string>(),
+});
+
 describe("SqlQuery", () => {
   it("builds the original spec example", () => {
     const query = users
@@ -31,8 +36,8 @@ describe("SqlQuery", () => {
       sql:
         'select "users".* from "users" ' +
         'left join "user_types" on "user_types"."id" = "users"."type_id" ' +
-        'where "users"."id" = $1',
-      params: [10],
+        'where "users"."id" = :users_id',
+      params: { users_id: 10 },
     });
   });
 
@@ -54,7 +59,7 @@ describe("SqlQuery", () => {
         'select "employees"."name", "manager"."name" as "manager_name" ' +
         'from "employees" left join "employees" as "manager" ' +
         'on "manager"."id" = "employees"."manager_id"',
-      params: [],
+      params: {},
     });
   });
 
@@ -72,7 +77,7 @@ describe("SqlQuery", () => {
 
     expect(query.toSql().sql).toBe(
       'select "users"."id" from "users" inner join ' +
-        '(select "users"."id" from "users" where "users"."id" > $1) as "recent" ' +
+        '(select "users"."id" from "users" where "users"."id" > :users_id) as "recent" ' +
         'on "users"."id" = "users"."id"',
     );
   });
@@ -93,8 +98,8 @@ describe("SqlQuery", () => {
     const b = base.where(users.id.eq(2));
 
     expect(base.toSql().sql).toBe('select "users"."id" from "users"');
-    expect(a.toSql().params).toEqual([1]);
-    expect(b.toSql().params).toEqual([2]);
+    expect(a.toSql().params).toEqual({ users_id: 1 });
+    expect(b.toSql().params).toEqual({ users_id: 2 });
   });
 
   it("accumulates where conditions with AND and groups boolean expressions", () => {
@@ -107,10 +112,10 @@ describe("SqlQuery", () => {
     expect(query.toSql()).toEqual({
       sql:
         'select "users"."id" from "users" where ' +
-        '"users"."name" like $1 ' +
+        '"users"."name" like :users_name ' +
         'and not ("users"."id" is null) ' +
-        'and ("users"."id" = $2 or "users"."id" = $3)',
-      params: ["%jeff%", 1, 2],
+        'and ("users"."id" = :users_id or "users"."id" = :users_id_2)',
+      params: { users_name: "%jeff%", users_id: 1, users_id_2: 2 },
     });
   });
 
@@ -123,9 +128,18 @@ describe("SqlQuery", () => {
     expect(query.toSql()).toEqual({
       sql:
         'select "users"."id" from "users" where ' +
-        '("users"."id" > $1 and "users"."id" < $2 and "users"."id" in ($3, $4, $5)) ' +
-        'and "users"."id" between $6 and $7',
-      params: [1, 5, 2, 3, 4, 1, 10],
+        '("users"."id" > :users_id and "users"."id" < :users_id_2 ' +
+        'and "users"."id" in (:users_id_3, :users_id_4, :users_id_5)) ' +
+        'and "users"."id" between :users_id_6 and :users_id_7',
+      params: {
+        users_id: 1,
+        users_id_2: 5,
+        users_id_3: 2,
+        users_id_4: 3,
+        users_id_5: 4,
+        users_id_6: 1,
+        users_id_7: 10,
+      },
     });
   });
 
@@ -138,10 +152,10 @@ describe("SqlQuery", () => {
       sql:
         'select "users"."id" from "users" where ' +
         '"users"."type_id" in (select "user_types"."id" from "user_types" ' +
-        'where "user_types"."name" = $1) ' +
+        'where "user_types"."name" = :user_types_name) ' +
         'and exists (select "user_types"."id" from "user_types" ' +
-        'where "user_types"."name" = $2)',
-      params: ["admin", "admin"],
+        'where "user_types"."name" = :user_types_name_2)',
+      params: { user_types_name: "admin", user_types_name_2: "admin" },
     });
   });
 
@@ -157,9 +171,9 @@ describe("SqlQuery", () => {
     expect(query.toSql()).toEqual({
       sql:
         'select "users"."type_id", count("users"."id") from "users" ' +
-        'group by "users"."type_id" having count("users"."id") > $1 ' +
+        'group by "users"."type_id" having count("users"."id") > :p1 ' +
         'order by "users"."type_id" desc limit 10 offset 5',
-      params: [2],
+      params: { p1: 2 },
     });
   });
 
@@ -199,17 +213,237 @@ describe("SqlQuery", () => {
     expect(query.toSql()).toEqual({
       sql:
         'select "users"."id" from "users" where ' +
-        'lower("users"."name") = $1 and upper(name) = $2',
-      params: ["jeff", "JEFF"],
+        'lower("users"."name") = :p1 and upper(name) = :p2',
+      params: { p1: "jeff", p2: "JEFF" },
     });
   });
 
-  it("returns dialect-tagged parameters", () => {
+  it("returns named parameters", () => {
     const query = users.select(users.id).where(users.id.eq(1));
     const result = query.toSql();
 
-    expect(result.params).toEqual([1]);
-    expect(result.sql).toContain("$1");
+    expect(result.params).toEqual({ users_id: 1 });
+    expect(result.sql).toContain(":users_id");
+  });
+
+  it("renders a count(*) query with the same joins and filters", () => {
+    const query = users
+      .select(users.star)
+      .leftJoin(userTypes)
+      .on(userTypes.id, users.typeId)
+      .where(users.id.eq(10))
+      .orderBy(users.name);
+
+    expect(query.toCountSql()).toEqual({
+      sql:
+        'select count(*) from "users" ' +
+        'left join "user_types" on "user_types"."id" = "users"."type_id" ' +
+        'where "users"."id" = :users_id',
+      params: { users_id: 10 },
+    });
+  });
+
+  it("counts paginated results through a subquery", () => {
+    const query = users
+      .select(users.id)
+      .where(users.typeId.eq(2))
+      .orderBy(users.id, "desc")
+      .limit(10)
+      .offset(5);
+
+    expect(query.toCountSql()).toEqual({
+      sql:
+        "select count(*) from (" +
+        'select "users"."id" from "users" where "users"."type_id" = :users_type_id ' +
+        'order by "users"."id" desc limit 10 offset 5) as "count"',
+      params: { users_type_id: 2 },
+    });
+  });
+
+  it("counts grouped and distinct results through a subquery", () => {
+    const grouped = users
+      .select(users.typeId, count(users.id))
+      .groupBy(users.typeId)
+      .having(count(users.id).gt(2));
+
+    expect(grouped.toCountSql()).toEqual({
+      sql:
+        "select count(*) from (" +
+        'select "users"."type_id", count("users"."id") from "users" ' +
+        'group by "users"."type_id" having count("users"."id") > :p1) as "count"',
+      params: { p1: 2 },
+    });
+
+    const distinct = users.select(users.typeId).distinct();
+
+    expect(distinct.toCountSql()).toEqual({
+      sql: "select count(*) from " + '(select distinct "users"."type_id" from "users") as "count"',
+      params: {},
+    });
+  });
+
+  it("supports cross joins without on()/using()", () => {
+    const query = users.select(users.id).crossJoin(userTypes).where(users.id.eq(1));
+
+    expect(query.toSql()).toEqual({
+      sql: 'select "users"."id" from "users" cross join "user_types" where "users"."id" = :users_id',
+      params: { users_id: 1 },
+    });
+  });
+
+  it("allows another join after a completed cross join", () => {
+    const query = users
+      .select(users.id)
+      .crossJoin(userTypes)
+      .leftJoin(addresses)
+      .on(addresses.userId, users.id)
+      .where(users.typeId.eq(1));
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select "users"."id" from "users" cross join "user_types" ' +
+        'left join "addresses" on "addresses"."user_id" = "users"."id" ' +
+        'where "users"."type_id" = :users_type_id',
+      params: { users_type_id: 1 },
+    });
+  });
+
+  it("renders a subquery on the right-hand side of a comparison", () => {
+    const adminType = userTypes.select(userTypes.id).where(userTypes.name.eq("admin"));
+    const query = users.select(users.id).where(users.typeId.eq(adminType));
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select "users"."id" from "users" where "users"."type_id" = ' +
+        '(select "user_types"."id" from "user_types" where "user_types"."name" = :user_types_name)',
+      params: { user_types_name: "admin" },
+    });
+  });
+
+  it("renders subqueries in other comparison operators and BETWEEN bounds", () => {
+    const adminType = userTypes.select(userTypes.id).where(userTypes.name.eq("admin"));
+    const query = users
+      .select(users.id)
+      .where(users.typeId.gt(adminType))
+      .where(users.typeId.between(adminType, adminType));
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select "users"."id" from "users" where ' +
+        '"users"."type_id" > ' +
+        '(select "user_types"."id" from "user_types" where "user_types"."name" = :user_types_name) ' +
+        'and "users"."type_id" between ' +
+        '(select "user_types"."id" from "user_types" ' +
+        'where "user_types"."name" = :user_types_name_2) and ' +
+        '(select "user_types"."id" from "user_types" ' +
+        'where "user_types"."name" = :user_types_name_3)',
+      params: {
+        user_types_name: "admin",
+        user_types_name_2: "admin",
+        user_types_name_3: "admin",
+      },
+    });
+  });
+
+  it("renders expressions in BETWEEN bounds", () => {
+    const query = users.select(users.id).where(users.id.between(users.typeId, users.typeId));
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select "users"."id" from "users" where ' +
+        '"users"."id" between "users"."type_id" and "users"."type_id"',
+      params: {},
+    });
+  });
+
+  it("strips aliases in GROUP BY and ORDER BY", () => {
+    const query = users
+      .select(users.typeId.as("t"), users.name.as("n"))
+      .groupBy(users.typeId.as("t"), users.name.as("n"))
+      .orderBy(users.typeId.as("t"), "desc")
+      .orderBy(users.name.as("n"), "asc", "last");
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select "users"."type_id" as "t", "users"."name" as "n" from "users" ' +
+        'group by "users"."type_id", "users"."name" ' +
+        'order by "users"."type_id" desc, "users"."name" asc nulls last',
+      params: {},
+    });
+  });
+});
+
+describe("removeColumn()", () => {
+  it("removes an explicitly selected column", () => {
+    const query = users.select(users.id, users.name, users.typeId).removeColumn(users.name);
+
+    expect(query.toSql()).toEqual({
+      sql: 'select "users"."id", "users"."type_id" from "users"',
+      params: {},
+    });
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{ id: number; type_id: number }>();
+  });
+
+  it("expands a star and removes the column", () => {
+    const query = users.select(users.star).removeColumn(users.name);
+
+    expect(query.toSql()).toEqual({
+      sql: 'select "users"."id", "users"."type_id" from "users"',
+      params: {},
+    });
+  });
+
+  it("expands star columns in id-first alphabetical order", () => {
+    const user = table("user", {
+      userId: col<number>(),
+      name: col<string>(),
+      addressId: col<number>(),
+      userTypeId: col<number>(),
+    });
+
+    const query = user.select(user.star).removeColumn(user.name);
+
+    expect(query.toSql().sql).toBe(
+      'select "user"."user_id", "user"."address_id", "user"."user_type_id" from "user"',
+    );
+  });
+
+  it("expands only the matching star across multiple tables", () => {
+    const query = users.select(users.star, userTypes.star).removeColumn(userTypes.id);
+
+    expect(query.toSql().sql).toBe('select "users".*, "user_types"."name" from "users"');
+  });
+
+  it("preserves filters after removing a column", () => {
+    const query = users.select(users.star).where(users.id.eq(1)).removeColumn(users.name);
+
+    expect(query.toSql()).toEqual({
+      sql: 'select "users"."id", "users"."type_id" from "users" where "users"."id" = :users_id',
+      params: { users_id: 1 },
+    });
+  });
+
+  it("throws when the column is not selected", () => {
+    const query = users.select(users.id);
+
+    expect(() => query.removeColumn(users.name)).toThrow(SqlBuildError);
+    expect(() => query.removeColumn(users.name)).toThrow(
+      'column "name" is not in the selected column list',
+    );
+  });
+
+  it("throws when the column is not part of the selected star", () => {
+    const query = users.select(users.star);
+
+    expect(() => query.removeColumn(userTypes.id)).toThrow(
+      'column "id" is not in the selected column list',
+    );
+  });
+
+  it("rejects removing the last selected column", () => {
+    const query = users.select(users.id);
+
+    expect(() => query.removeColumn(users.id)).toThrow(/no selected columns/);
   });
 });
 
@@ -239,5 +473,30 @@ describe("build-time validation", () => {
   it("rejects negative limit/offset", () => {
     expect(() => users.select(users.id).limit(-1)).toThrow(/non-negative/);
     expect(() => users.select(users.id).offset(1.5)).toThrow(/non-negative/);
+  });
+
+  it("rejects on()/using() on a cross join", () => {
+    const joined = users.select(users.id).crossJoin(userTypes);
+
+    expect(() => joined.on(userTypes.id, users.typeId)).toThrow(/cross join/);
+    expect(() => joined.using("id")).toThrow(/cross join/);
+  });
+
+  it("rejects an empty using() column list", () => {
+    const joined = users.select(users.id).leftJoin(userTypes);
+
+    expect(() => joined.using()).toThrow(/at least one column/);
+  });
+
+  it("validates raw() placeholder counts", () => {
+    expect(() => raw("? = ?", 1)).toThrow(SqlBuildError);
+    expect(() => raw("? = ?", 1, 2, 3)).toThrow(SqlBuildError);
+    expect(() => raw("? = ?", 1)).toThrow(/received 1 value\(s\) for 2 placeholder\(s\)/);
+    expect(() => raw("? = ?", 1, 2, 3)).toThrow(/received 3 value\(s\) for 2 placeholder\(s\)/);
+  });
+
+  it("accepts raw() text with matching placeholder counts", () => {
+    expect(() => raw("now()")).not.toThrow();
+    expect(() => raw("? = ?", 1, 2)).not.toThrow();
   });
 });

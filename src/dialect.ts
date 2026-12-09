@@ -1,7 +1,7 @@
 export interface Dialect {
   readonly name: string;
   quoteIdentifier(identifier: string): string;
-  placeholder(index: number): string;
+  placeholder(name: string): string;
 }
 
 export const postgres: Dialect = {
@@ -9,7 +9,7 @@ export const postgres: Dialect = {
   quoteIdentifier(identifier) {
     return `"${identifier.replace(/"/g, '""')}"`;
   },
-  placeholder(index) {
-    return `$${index}`;
+  placeholder(name) {
+    return `:${name}`;
   },
 };
