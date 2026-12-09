@@ -84,7 +84,7 @@ Rules:
 
 - `table(name, columns)` returns a `SqlTable<Row>` where `Row` is inferred from the column declarations.
 - Each column is a `SqlCol<T>` exposing comparison/operator methods.
-- `table.star` is a special selector that represents `table.*` and yields the full `Row` type.
+- `table.star` is a special selector that expands to every column of the table (never `table.*`) and yields the full `Row` type.
 - Column SQL name is derived from the property key by converting camelCase to snake_case (`typeId` → `"type_id"`, `userId` → `"user_id"`, `line1` → `"line1"`). An explicit name overrides it: `col<number>("legacy_id")`.
 - A table also acts as the entry point for a query (see "Query entry").
 - `table.columns()` and `table.star.columns()` return the table's columns in display order: id-style columns (`id`, `<table>id`, or snake-cased `<table>_id`) first, then all remaining columns alphabetically.
@@ -109,7 +109,7 @@ Only the implicit-`FROM` form is supported in v1; `select().from(...)` is not pa
 
 - `select(...cols)` appends columns/expressions to the `SELECT` list and returns a new query.
 - `select()` can be called multiple times; selections accumulate.
-- `select(table.star)` selects every column of that table.
+- `select(table.star)` expands to every column of that table in display order; generated SQL never contains `table.*`.
 - `removeColumn(col)` removes a selected column. If the selection includes the matching `table.star`, that star expands to the table's columns with the removed column omitted. Throws `SqlBuildError` naming the column when it is not in the selected column list, or when removal would leave no selected columns.
 - Each selected item may be aliased with `.as("alias")`; aliases feed into the inferred row type.
 
@@ -153,26 +153,34 @@ const q = users.select(users.id, users.name);
 
 ### Deduplication
 
-- `distinct()` and `distinctOn(...cols)` (Postgres).
+- `distinct()`.
+- `distinctOn(...cols)` (Postgres); aliases are stripped and at least one column is required.
 
 ### Subqueries
 
 - A query can be aliased and used as a table in `FROM`/join: `query.as("recent")`.
-- Scalar subqueries in the select list.
+- An aliased query in a select list renders a parenthesized scalar subquery: `users.select(adminType.as("admin_id"))`.
+- Aliased subqueries expose their projected columns as properties (`recent.id`, `recent.name`) for later joins, filters, and selections.
+- Column comparisons type-check scalar subqueries against the column type (`users.typeId.eq(idQuery)` is allowed; a string-valued subquery is rejected).
 - `col.in(query)` / `col.in(values)` for `IN` predicates.
 - `exists(query)` / `notExists(query)`.
 
 ### Set operations
 
 - `union(query)`, `unionAll(query)`, `intersect(query)`, `except(query)`.
+- The right-hand query is rendered parenthesized. Both sides must select the same number of columns (stars count as their expanded width).
+- `orderBy` / `limit` / `offset` on the left query apply to the combined result.
 
 ### CTEs
 
-- `with("name", query)` for `WITH` clauses.
+- `with("name", query)` prepends a `WITH` clause; repeated calls accumulate in order.
+- CTE names must be non-empty.
 
 ### Window functions
 
-- `over(...)`, `partitionBy(...)`.
+- `expr.over(...)` renders `expr over (...)`, e.g. `count(users.id).over(partitionBy(users.typeId))`.
+- `partitionBy(...cols)` starts a window spec; `.orderBy(col, direction, nulls?)` can be chained on it.
+- `over()` renders an empty window (`over ()`); `over(col, ...)` treats the arguments as partition columns.
 
 ### Raw escape hatch
 
@@ -201,10 +209,13 @@ Rules:
 
 ## Expressions & functions
 
-- Arithmetic: `+`, `-`, `*`, `/` between columns/literals.
+- Arithmetic: `add` / `subtract` (`sub`) / `multiply` (`mul`) / `divide` (`div`) methods render `+`, `-`, `*`, `/`; matching standalone helpers are exported. Nested arithmetic is parenthesized correctly.
 - Aliasing: `.as("alias")` on any expression.
 - Aggregates are standalone functions: `count(expr?)`, `countDistinct(expr)`, `min(expr)`, `max(expr)`, `sum(expr)`, `avg(expr)`.
-- Other functions: `coalesce`, `case`/`when`/`then`/`else`, `cast`, `concat`, string/date helpers (expand as needed).
+- Conditional expressions: `caseWhen(condition, value)` / `caseExpression()`, chaining `.when(...)`, `.then(value)`, and `.else(value)`.
+- Other functions: `coalesce`, `cast`, `concat`, `nullif`, `greatest`, `least`, `any`, `all`.
+- String helpers: `lower`, `upper`, `trim`, `ltrim`, `rtrim`, `length`, `substring`, `replace`.
+- Date helpers: `now`, `currentDate`, `currentTimestamp`, `dateTrunc`, `extract`.
 - `orderBy` takes an explicit direction: `orderBy(col, "asc" | "desc")` (default `"asc"`), with optional null ordering.
 
 ## Immutability
@@ -223,19 +234,20 @@ const b = base.where(users.id.eq(2)); // independent of `a`
 ## Rendering & parameters
 
 - `toSql()` returns `{ sql, params }`.
-- `toCountSql()` returns the same `{ sql, params }` shape for counting result rows. Simple queries render `select count(*)` with the same joins and `WHERE` (ignoring `ORDER BY`); queries using `distinct`, `group by`, `having`, `limit`, or `offset` wrap the full statement: `select count(*) from (<sql>) as "count"`.
+- `toCountSql()` returns the same `{ sql, params }` shape for counting result rows. Simple queries render `select count(*)` with the same joins and `WHERE` (ignoring `ORDER BY`); queries using `distinct`, `distinct on`, grouping, `having`, set operations, `limit`, or `offset` wrap the full statement: `select count(*) from (<sql>) as "count"`.
 - Postgres placeholders are named: `:name`, `:name_2`, ... Names come from the compared column (`"users"."id" = :users_id`); aliased tables use their alias (`:u_id`). Binds with no column context fall back to `:p1`, `:p2`, ... Repeated names get a numeric suffix so every placeholder is unique.
 - `params` is an object keyed by placeholder name: `{ users_id: 10 }`.
+- Star selections are expanded to an explicit, ordered column list; `toSql()` never emits `SELECT *`.
 - Identifiers are quoted with `"`.
 - No inlined literals in `toSql()`.
-- A separate `toPrettySql()` returns the same statement formatted across multiple indented lines, for debugging.
+- A separate `toPrettySql()` returns the same SQL formatted across multiple indented lines for debugging.
 
 Example:
 
 ```ts
 query.toSql();
 // {
-//   sql: 'select "users".* from "users" ' +
+//   sql: 'select "users"."id", "users"."name", "users"."type_id" from "users" ' +
 //        'left join "user_types" on "user_types"."id" = "users"."type_id" ' +
 //        'where "users"."id" = :users_id',
 //   params: { users_id: 10 },
@@ -254,6 +266,9 @@ query.toSql();
 - `select(table.star)` expands to the table's full `Row` type.
 - `toSql()` does not depend on row type.
 - Aliased items use the alias as the key in the inferred row; aliased subqueries/joins contribute their projected columns.
+- Aliased subqueries expose projected columns as typed properties (`recent.id`), and scalar subquery comparisons require a compatible value type.
+- Outer joins apply `| null` to the null-extended side: left joins nullify the joined table, right joins nullify the preserved left side, and full joins nullify both. Inner and cross joins stay non-nullable.
+- Selecting multiple stars intersects their rows; overlapping keys with compatible types keep that type, while incompatible overlaps become `never`.
 
 ```ts
 const q = users
@@ -292,10 +307,12 @@ Order of work after the v1 core:
    - [x] `GROUP BY`/`ORDER BY` must strip aliases (no `AS` inside those clauses).
    - [x] `using()` must reject an empty column list.
    - [x] `raw()` must validate that every `?` has a matching value and vice versa.
-2. **Finish spec v1**: set operations, CTEs, window functions, `distinctOn`, `toPrettySql`.
-3. **Subquery ergonomics**: scalar subqueries in `SELECT`, scalar comparison typing, projected columns on `SubquerySource`.
-4. **Expression library**: arithmetic, `CASE`, string/date functions, `ANY`/`ALL`, `NULLIF`/`GREATEST`/`LEAST`.
-5. **Typing**: outer-join nullability (`| null`), overlapping `star` keys.
+2. **Finish spec v1** 
+   — [x] set operations, CTEs, window functions, `distinctOn`, `toPrettySql`.
+3. **Subquery ergonomics** 
+   — [x] scalar subqueries in `SELECT`, scalar comparison typing, projected columns on `SubquerySource`.
+4. **Expression library** — [x] arithmetic, `CASE`, string/date functions, `ANY`/`ALL`, `NULLIF`/`GREATEST`/`LEAST`.
+5. **Typing** — [x] outer-join nullability (`| null`), overlapping `star` keys.
 6. **Second dialect**: SQLite or MySQL; extend the dialect seam for clause syntax.
 
 ## Open questions

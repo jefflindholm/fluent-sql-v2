@@ -1,6 +1,13 @@
 import { SqlBuildError } from "./errors";
 import { SqlExpression, StarSelector } from "./expression";
-import type { ColumnRef, RenderContext, SqlCondition, SqlNode, TableSource } from "./expression";
+import type {
+  ColumnRef,
+  ComparisonValue,
+  RenderContext,
+  ScalarNode,
+  SqlCondition,
+  TableSource,
+} from "./expression";
 import { SqlQuery } from "./query";
 
 /** A column definition passed to `table()`. `T` is the column's value type. */
@@ -36,27 +43,62 @@ export type RowOf<C extends ColumnDefs> = {
 };
 
 /** The column properties exposed on a table instance. */
-export type ColumnsOf<C extends ColumnDefs> = {
+export type ColumnsOf<C extends ColumnDefs, TableName extends string = string> = {
   readonly [K in keyof C]: C[K] extends ColumnDef<infer T>
-    ? SqlCol<T, SnakeCase<K & string>>
+    ? SqlCol<T, SnakeCase<K & string>, TableName>
     : never;
 };
 
-export type SqlTableOf<C extends ColumnDefs> = SqlTable<RowOf<C>> & ColumnsOf<C>;
+export type SqlTableOf<C extends ColumnDefs, Name extends string = string> = SqlTable<
+  RowOf<C>,
+  Name
+> &
+  ColumnsOf<C, Name>;
+
+/** An aliased scalar subquery usable in a `SELECT` list. */
+export interface ScalarSelect<Alias extends string = string, T = unknown> extends ScalarNode<T> {
+  readonly __scalarAlias: Alias;
+}
 
 /** Anything selectable in a `SELECT` list. */
-export type SelectItem = SqlExpression<unknown, string | undefined> | StarSelector<unknown>;
+export type SelectItem =
+  | SqlExpression<unknown, string | undefined>
+  | StarSelector<unknown>
+  | ScalarSelect<string, unknown>;
+
+/** The column properties exposed by a projected subquery. */
+export type SubqueryColumns<Row, TableName extends string = string> = {
+  readonly [K in keyof Row]: SqlCol<Row[K], K & string, TableName>;
+};
+
+type NullableValue<
+  T,
+  TableName extends string,
+  Nullable extends string,
+> = TableName extends Nullable ? T | null : T;
+
+type NullableRow<
+  Row,
+  TableName extends string,
+  Nullable extends string,
+> = TableName extends Nullable ? { [K in keyof Row]: Row[K] | null } : Row;
 
 /** The row contribution of a single selected item. */
-export type RowFromItem<I> = I extends SqlCol<infer T, infer N>
-  ? { [K in N]: T }
-  : I extends StarSelector<infer R>
-    ? R
-    : I extends SqlExpression<infer T, infer A>
-      ? [A] extends [string]
-        ? { [K in A]: T }
-        : { value: T }
-      : never;
+export type RowFromItem<I, Nullable extends string = never> = I extends SqlCol<
+  infer T,
+  infer N,
+  infer TN
+>
+  ? { [K in N]: NullableValue<T, TN, Nullable> }
+  : I extends StarSelector<infer R, infer TN>
+    ? NullableRow<R, TN, Nullable>
+    : I extends ScalarSelect<infer A, infer T>
+      ? { [K in A]: T }
+      : I extends SqlExpression<infer T, infer A>
+        ? [A] extends [string]
+          ? { [K in A]: T }
+          : { value: T }
+        : never;
 
 type UnionToIntersection<U> = (U extends unknown ? (arg: U) => void : never) extends (
   arg: infer I,
@@ -65,14 +107,16 @@ type UnionToIntersection<U> = (U extends unknown ? (arg: U) => void : never) ext
   : never;
 
 /** The combined row type of a `select(...)` call. */
-export type RowFromItems<Items extends readonly [SelectItem, ...SelectItem[]]> =
-  UnionToIntersection<
-    {
-      [K in keyof Items]: RowFromItem<Items[K]>;
-    }[number]
-  >;
+export type RowFromItems<
+  Items extends readonly [SelectItem, ...SelectItem[]],
+  Nullable extends string = never,
+> = UnionToIntersection<
+  {
+    [K in keyof Items]: RowFromItem<Items[K], Nullable>;
+  }[number]
+>;
 
-function snakeCase(input: string): string {
+export function snakeCase(input: string): string {
   return input.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
 }
 
@@ -101,8 +145,13 @@ function orderedColumns(
 }
 
 /** A typed column reference. */
-export class SqlCol<T, Name extends string = string> extends SqlExpression<T> {
+export class SqlCol<
+  T,
+  Name extends string = string,
+  TableName extends string = string,
+> extends SqlExpression<T> {
   declare readonly __colName?: Name;
+  declare readonly __tableName?: TableName;
 
   constructor(
     readonly table: TableSource,
@@ -120,46 +169,49 @@ export class SqlCol<T, Name extends string = string> extends SqlExpression<T> {
     return `${this.table.referenceName()}_${this.name}`;
   }
 
-  override eq(value: T | SqlNode): SqlCondition {
+  override eq(value: ComparisonValue<T>): SqlCondition {
     return super.eq(value);
   }
 
-  override neq(value: T | SqlNode): SqlCondition {
+  override neq(value: ComparisonValue<T>): SqlCondition {
     return super.neq(value);
   }
 
-  override gt(value: T | SqlNode): SqlCondition {
+  override gt(value: ComparisonValue<T>): SqlCondition {
     return super.gt(value);
   }
 
-  override gte(value: T | SqlNode): SqlCondition {
+  override gte(value: ComparisonValue<T>): SqlCondition {
     return super.gte(value);
   }
 
-  override lt(value: T | SqlNode): SqlCondition {
+  override lt(value: ComparisonValue<T>): SqlCondition {
     return super.lt(value);
   }
 
-  override lte(value: T | SqlNode): SqlCondition {
+  override lte(value: ComparisonValue<T>): SqlCondition {
     return super.lte(value);
   }
 
-  override in(values: readonly T[] | SqlNode): SqlCondition {
+  override in(values: readonly T[] | ScalarNode<T>): SqlCondition {
     return super.in(values);
   }
 
-  override notIn(values: readonly T[] | SqlNode): SqlCondition {
+  override notIn(values: readonly T[] | ScalarNode<T>): SqlCondition {
     return super.notIn(values);
   }
 
-  override between(lower: T | SqlNode, upper: T | SqlNode): SqlCondition {
+  override between(lower: ComparisonValue<T>, upper: ComparisonValue<T>): SqlCondition {
     return super.between(lower, upper);
   }
 }
 
 /** A typed table. Columns are attached as properties by `table()`. */
-export class SqlTable<Row = Record<string, unknown>> implements TableSource {
-  readonly star: StarSelector<Row>;
+export class SqlTable<Row = Record<string, unknown>, Name extends string = string>
+  implements TableSource
+{
+  declare readonly __tableName?: Name;
+  readonly star: StarSelector<Row, Name>;
   #name: string;
   #alias: string | undefined;
   #columns = new Map<string, SqlCol<unknown, string>>();
@@ -167,7 +219,7 @@ export class SqlTable<Row = Record<string, unknown>> implements TableSource {
   constructor(name: string, alias?: string) {
     this.#name = name;
     this.#alias = alias;
-    this.star = new StarSelector<Row>(this, () =>
+    this.star = new StarSelector<Row, Name>(this, () =>
       orderedColumns(this.#columns.values(), this.#name),
     );
   }
@@ -192,15 +244,15 @@ export class SqlTable<Row = Record<string, unknown>> implements TableSource {
 
   select<const Items extends readonly [SelectItem, ...SelectItem[]]>(
     ...items: Items
-  ): SqlQuery<RowFromItems<Items>> {
-    return SqlQuery.from(this).select(...items) as SqlQuery<RowFromItems<Items>>;
+  ): SqlQuery<RowFromItems<Items>, never, Name> {
+    return SqlQuery.from(this).select(...items) as SqlQuery<RowFromItems<Items>, never, Name>;
   }
 
   as(alias: string): this {
     if (alias.trim() === "") {
       throw new SqlBuildError("alias must not be empty");
     }
-    const clone = new SqlTable<Row>(this.#name, alias);
+    const clone = new SqlTable<Row, Name>(this.#name, alias);
     for (const [key, column] of this.#columns) {
       const rebound = new SqlCol<unknown, string>(clone, column.name, key);
       clone.#columns.set(key, rebound);
@@ -217,13 +269,16 @@ export class SqlTable<Row = Record<string, unknown>> implements TableSource {
 }
 
 /** Declares a table and its columns. */
-export function table<const C extends ColumnDefs>(name: string, columns: C): SqlTableOf<C> {
-  const instance = new SqlTable<RowOf<C>>(name);
+export function table<const N extends string, const C extends ColumnDefs>(
+  name: N,
+  columns: C,
+): SqlTableOf<C, N> {
+  const instance = new SqlTable<RowOf<C>, N>(name);
 
   for (const [key, def] of Object.entries(columns)) {
     const column = new SqlCol<unknown, string>(instance, def.name ?? snakeCase(key), key);
     instance._defineColumn(key, column);
   }
 
-  return instance as unknown as SqlTableOf<C>;
+  return instance as unknown as SqlTableOf<C, N>;
 }

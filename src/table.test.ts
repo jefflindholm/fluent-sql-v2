@@ -23,11 +23,13 @@ describe("table()", () => {
     expect(legacy.legacyId.name).toBe("weird_id");
   });
 
-  it("renders qualified columns and the star selector", () => {
+  it("expands the star selector into ordered columns", () => {
     const query = users.select(users.star).where(users.id.eq(10));
 
     expect(query.toSql()).toEqual({
-      sql: 'select "users".* from "users" where "users"."id" = :users_id',
+      sql:
+        'select "users"."id", "users"."name", "users"."type_id" from "users" ' +
+        'where "users"."id" = :users_id',
       params: { users_id: 10 },
     });
   });
@@ -37,7 +39,9 @@ describe("table()", () => {
     const query = u.select(u.star).where(u.id.eq(1));
 
     expect(query.toSql()).toEqual({
-      sql: 'select "u".* from "users" as "u" where "u"."id" = :u_id',
+      sql:
+        'select "u"."id", "u"."name", "u"."type_id" from "users" as "u" ' +
+        'where "u"."id" = :u_id',
       params: { u_id: 1 },
     });
   });
@@ -91,8 +95,8 @@ describe("table()", () => {
   it("preserves column types on aliased tables", () => {
     const u = users.as("u");
 
-    expectTypeOf(u.id).toEqualTypeOf<SqlCol<number, "id">>();
-    expectTypeOf(u.typeId).toEqualTypeOf<SqlCol<number, "type_id">>();
+    expectTypeOf(u.id).toEqualTypeOf<SqlCol<number, "id", "users">>();
+    expectTypeOf(u.typeId).toEqualTypeOf<SqlCol<number, "type_id", "users">>();
   });
 
   it("rejects empty aliases", () => {

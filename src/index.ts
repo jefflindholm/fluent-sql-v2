@@ -15,12 +15,61 @@ export type { Dialect } from "./dialect";
 export { SqlBuildError } from "./errors";
 export {
   AliasedExpression,
+  CaseBuilder,
+  CaseThen,
   RenderContext,
   SqlExpression,
   StarSelector,
+  WindowSpec,
+  add,
+  caseExpression,
+  caseWhen,
+  div,
+  divide,
+  mul,
+  multiply,
+  partitionBy,
+  sub,
+  subtract,
+  when,
 } from "./expression";
-export type { AnyExpression, ColumnRef, SqlNode, TableSource } from "./expression";
-export { avg, cast, coalesce, count, countDistinct, max, min, sum } from "./functions";
+export type {
+  AnyExpression,
+  ColumnRef,
+  ComparisonValue,
+  ScalarNode,
+  SqlNode,
+  TableSource,
+} from "./expression";
+export {
+  all,
+  any,
+  avg,
+  cast,
+  coalesce,
+  concat,
+  count,
+  countDistinct,
+  currentDate,
+  currentTimestamp,
+  dateTrunc,
+  extract,
+  greatest,
+  least,
+  length,
+  lower,
+  ltrim,
+  max,
+  min,
+  now,
+  nullif,
+  replace,
+  rtrim,
+  substring,
+  sum,
+  trim,
+  upper,
+} from "./functions";
 export { raw, sql } from "./raw";
 export type {
   ColumnDef,
@@ -28,10 +77,12 @@ export type {
   RowFromItem,
   RowFromItems,
   RowOf,
+  ScalarSelect,
   SelectItem,
   SnakeCase,
   SqlTableOf,
+  SubqueryColumns,
 } from "./table";
 export { col, SqlCol, SqlTable, table } from "./table";
 export { SqlQuery, SubquerySource } from "./query";
-export type { JoinKind } from "./query";
+export type { JoinKind, SetOperationKind } from "./query";

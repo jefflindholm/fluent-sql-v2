@@ -2,11 +2,23 @@ import { comparison } from "./conditions";
 import { postgres } from "./dialect";
 import type { Dialect } from "./dialect";
 import { SqlBuildError } from "./errors";
-import { RenderContext, StarSelector, isColumn, unwrapAlias } from "./expression";
+import {
+  AliasedExpression,
+  RenderContext,
+  StarSelector,
+  isColumn,
+  unwrapAlias,
+} from "./expression";
 import type { AnyExpression, SqlExpression, SqlNode, TableSource } from "./expression";
-import type { RowFromItems, SelectItem, SqlCol } from "./table";
+import { SqlCol, snakeCase } from "./table";
+import type { RowFromItems, SelectItem, SubqueryColumns } from "./table";
 
 type EmptyRow = Record<never, never>;
+
+/** Minimal query shape accepted by CTEs and set operations. */
+interface QueryInput extends SqlNode {
+  projectedColumns(): { key: string; name: string }[];
+}
 
 export type JoinKind = "inner" | "left" | "right" | "full" | "cross";
 
@@ -23,6 +35,18 @@ interface OrderClause {
   nulls?: "first" | "last";
 }
 
+interface CteClause {
+  name: string;
+  query: QueryInput;
+}
+
+export type SetOperationKind = "union" | "union all" | "intersect" | "except";
+
+interface SetOperationClause {
+  kind: SetOperationKind;
+  query: QueryInput;
+}
+
 interface QueryState {
   from: TableSource;
   selects: SelectItem[];
@@ -32,18 +56,34 @@ interface QueryState {
   havings: SqlNode[];
   orders: OrderClause[];
   distinct: boolean;
+  distinctOn: SqlNode[];
+  ctes: CteClause[];
+  setOperations: SetOperationClause[];
   limit?: number;
   offset?: number;
 }
 
+type TableNameOf<T> = T extends { readonly __tableName?: infer N extends string } ? N : never;
+
+type NullifyRow<Row> = { [K in keyof Row]: Row[K] | null };
+
 /**
  * An immutable `SELECT` statement. Every builder method returns a new query.
  */
-export class SqlQuery<Row = EmptyRow> implements SqlNode {
+export class SqlQuery<
+  Row = EmptyRow,
+  NullableTables extends string = never,
+  JoinedTables extends string = never,
+> implements SqlNode
+{
+  declare readonly __scalarType?: Row[keyof Row];
+
   private constructor(private readonly state: QueryState) {}
 
-  static from(table: TableSource): SqlQuery<EmptyRow> {
-    return new SqlQuery<EmptyRow>({
+  static from<Table extends TableSource>(
+    table: Table,
+  ): SqlQuery<EmptyRow, never, TableNameOf<Table>> {
+    return new SqlQuery<EmptyRow, never, TableNameOf<Table>>({
       from: table,
       selects: [],
       joins: [],
@@ -52,11 +92,18 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
       havings: [],
       orders: [],
       distinct: false,
+      distinctOn: [],
+      ctes: [],
+      setOperations: [],
     });
   }
 
-  private clone<NextRow = Row>(patch: Partial<QueryState>): SqlQuery<NextRow> {
-    return new SqlQuery<NextRow>({ ...this.state, ...patch });
+  private clone<
+    NextRow = Row,
+    NextNullable extends string = NullableTables,
+    NextJoined extends string = JoinedTables,
+  >(patch: Partial<QueryState>): SqlQuery<NextRow, NextNullable, NextJoined> {
+    return new SqlQuery<NextRow, NextNullable, NextJoined>({ ...this.state, ...patch });
   }
 
   private assertComplete(): void {
@@ -68,9 +115,9 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
 
   select<const Items extends readonly [SelectItem, ...SelectItem[]]>(
     ...items: Items
-  ): SqlQuery<Row & RowFromItems<Items>> {
+  ): SqlQuery<Row & RowFromItems<Items, NullableTables>, NullableTables, JoinedTables> {
     this.assertComplete();
-    return this.clone<Row & RowFromItems<Items>>({
+    return this.clone<Row & RowFromItems<Items, NullableTables>, NullableTables, JoinedTables>({
       selects: [...this.state.selects, ...items],
     });
   }
@@ -80,7 +127,9 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
    * into the table's columns with the removed column omitted. Throws when the
    * column is not part of the current selection.
    */
-  removeColumn<Name extends string, T>(column: SqlCol<T, Name>): SqlQuery<Omit<Row, Name>> {
+  removeColumn<Name extends string, T>(
+    column: SqlCol<T, Name>,
+  ): SqlQuery<Omit<Row, Name>, NullableTables, JoinedTables> {
     this.assertComplete();
 
     const selects: SelectItem[] = [];
@@ -113,40 +162,79 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
       throw new SqlBuildError("removeColumn() would leave no selected columns");
     }
 
-    return this.clone<Omit<Row, Name>>({ selects });
+    return this.clone<Omit<Row, Name>, NullableTables, JoinedTables>({ selects });
   }
 
-  where(condition: SqlNode): SqlQuery<Row> {
+  where(condition: SqlNode): SqlQuery<Row, NullableTables, JoinedTables> {
     this.assertComplete();
     return this.clone({ wheres: [...this.state.wheres, condition] });
   }
 
-  innerJoin(table: TableSource): SqlQuery<Row> {
-    return this.addJoin("inner", table);
+  innerJoin<Table extends TableSource>(
+    table: Table,
+  ): SqlQuery<Row, NullableTables, JoinedTables | TableNameOf<Table>> {
+    return this.addJoin<Row, NullableTables, JoinedTables | TableNameOf<Table>>("inner", table);
   }
 
-  leftJoin(table: TableSource): SqlQuery<Row> {
-    return this.addJoin("left", table);
+  leftJoin<Table extends TableSource>(
+    table: Table,
+  ): SqlQuery<Row, NullableTables | TableNameOf<Table>, JoinedTables | TableNameOf<Table>> {
+    return this.addJoin<
+      Row,
+      NullableTables | TableNameOf<Table>,
+      JoinedTables | TableNameOf<Table>
+    >("left", table);
   }
 
-  rightJoin(table: TableSource): SqlQuery<Row> {
-    return this.addJoin("right", table);
+  rightJoin<Table extends TableSource>(
+    table: Table,
+  ): SqlQuery<
+    NullifyRow<Row>,
+    NullableTables | Exclude<JoinedTables, TableNameOf<Table>>,
+    JoinedTables | TableNameOf<Table>
+  > {
+    return this.addJoin<
+      NullifyRow<Row>,
+      NullableTables | Exclude<JoinedTables, TableNameOf<Table>>,
+      JoinedTables | TableNameOf<Table>
+    >("right", table);
   }
 
-  fullJoin(table: TableSource): SqlQuery<Row> {
-    return this.addJoin("full", table);
+  fullJoin<Table extends TableSource>(
+    table: Table,
+  ): SqlQuery<
+    NullifyRow<Row>,
+    NullableTables | JoinedTables | TableNameOf<Table>,
+    JoinedTables | TableNameOf<Table>
+  > {
+    return this.addJoin<
+      NullifyRow<Row>,
+      NullableTables | JoinedTables | TableNameOf<Table>,
+      JoinedTables | TableNameOf<Table>
+    >("full", table);
   }
 
-  crossJoin(table: TableSource): SqlQuery<Row> {
-    return this.addJoin("cross", table);
+  crossJoin<Table extends TableSource>(
+    table: Table,
+  ): SqlQuery<Row, NullableTables, JoinedTables | TableNameOf<Table>> {
+    return this.addJoin<Row, NullableTables, JoinedTables | TableNameOf<Table>>("cross", table);
   }
 
-  private addJoin(kind: JoinKind, table: TableSource): SqlQuery<Row> {
+  private addJoin<
+    NextRow = Row,
+    NextNullable extends string = NullableTables,
+    NextJoined extends string = JoinedTables,
+  >(kind: JoinKind, table: TableSource): SqlQuery<NextRow, NextNullable, NextJoined> {
     this.assertComplete();
-    return this.clone({ joins: [...this.state.joins, { kind, table }] });
+    return this.clone<NextRow, NextNullable, NextJoined>({
+      joins: [...this.state.joins, { kind, table }],
+    });
   }
 
-  on(left: SqlExpression<unknown>, right: SqlExpression<unknown>): SqlQuery<Row> {
+  on(
+    left: SqlExpression<unknown>,
+    right: SqlExpression<unknown>,
+  ): SqlQuery<Row, NullableTables, JoinedTables> {
     const joins = [...this.state.joins];
     const last = joins[joins.length - 1];
     if (!last) {
@@ -162,7 +250,9 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
     return this.clone({ joins });
   }
 
-  using(...columns: ReadonlyArray<string | SqlCol<unknown, string>>): SqlQuery<Row> {
+  using(
+    ...columns: ReadonlyArray<string | SqlCol<unknown, string>>
+  ): SqlQuery<Row, NullableTables, JoinedTables> {
     const joins = [...this.state.joins];
     const last = joins[joins.length - 1];
     if (!last) {
@@ -182,12 +272,12 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
     return this.clone({ joins });
   }
 
-  groupBy(...expressions: AnyExpression[]): SqlQuery<Row> {
+  groupBy(...expressions: AnyExpression[]): SqlQuery<Row, NullableTables, JoinedTables> {
     this.assertComplete();
     return this.clone({ groups: [...this.state.groups, ...expressions.map(unwrapAlias)] });
   }
 
-  having(condition: SqlNode): SqlQuery<Row> {
+  having(condition: SqlNode): SqlQuery<Row, NullableTables, JoinedTables> {
     this.assertComplete();
     return this.clone({ havings: [...this.state.havings, condition] });
   }
@@ -196,60 +286,183 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
     expression: AnyExpression,
     direction: "asc" | "desc" = "asc",
     nulls?: "first" | "last",
-  ): SqlQuery<Row> {
+  ): SqlQuery<Row, NullableTables, JoinedTables> {
     this.assertComplete();
     return this.clone({
       orders: [...this.state.orders, { expression: unwrapAlias(expression), direction, nulls }],
     });
   }
 
-  limit(count: number): SqlQuery<Row> {
+  limit(count: number): SqlQuery<Row, NullableTables, JoinedTables> {
     assertNonNegative("limit", count);
     this.assertComplete();
     return this.clone({ limit: count });
   }
 
-  offset(count: number): SqlQuery<Row> {
+  offset(count: number): SqlQuery<Row, NullableTables, JoinedTables> {
     assertNonNegative("offset", count);
     this.assertComplete();
     return this.clone({ offset: count });
   }
 
-  distinct(): SqlQuery<Row> {
+  distinct(): SqlQuery<Row, NullableTables, JoinedTables> {
     this.assertComplete();
     return this.clone({ distinct: true });
   }
 
-  /** Uses this query as a table source, e.g. in `FROM` or a join. */
-  as(alias: string): SubquerySource {
-    return new SubquerySource(this, alias);
+  /** Postgres `DISTINCT ON (...)`; aliases are stripped. */
+  distinctOn(...expressions: AnyExpression[]): SqlQuery<Row, NullableTables, JoinedTables> {
+    this.assertComplete();
+    if (expressions.length === 0) {
+      throw new SqlBuildError("distinctOn() requires at least one column");
+    }
+    return this.clone({ distinctOn: expressions.map(unwrapAlias) });
+  }
+
+  /** Prepends a common table expression (`WITH name AS (...)`). */
+  with(name: string, query: QueryInput): SqlQuery<Row, NullableTables, JoinedTables> {
+    this.assertComplete();
+    if (name.trim() === "") {
+      throw new SqlBuildError("CTE name must not be empty");
+    }
+    return this.clone({ ctes: [...this.state.ctes, { name, query }] });
+  }
+
+  union(query: QueryInput): SqlQuery<Row, NullableTables, JoinedTables> {
+    return this.addSetOperation("union", query);
+  }
+
+  unionAll(query: QueryInput): SqlQuery<Row, NullableTables, JoinedTables> {
+    return this.addSetOperation("union all", query);
+  }
+
+  intersect(query: QueryInput): SqlQuery<Row, NullableTables, JoinedTables> {
+    return this.addSetOperation("intersect", query);
+  }
+
+  except(query: QueryInput): SqlQuery<Row, NullableTables, JoinedTables> {
+    return this.addSetOperation("except", query);
+  }
+
+  private addSetOperation(
+    kind: SetOperationKind,
+    query: QueryInput,
+  ): SqlQuery<Row, NullableTables, JoinedTables> {
+    this.assertComplete();
+
+    const leftWidth = this.selectionWidth();
+    const rightWidth = query.projectedColumns().length;
+    if (leftWidth !== rightWidth) {
+      throw new SqlBuildError(
+        `${kind} requires matching column counts (${leftWidth} vs ${rightWidth})`,
+      );
+    }
+
+    return this.clone({
+      setOperations: [...this.state.setOperations, { kind, query }],
+    });
+  }
+
+  private selectionWidth(): number {
+    return this.state.selects.reduce(
+      (width, item) => width + (item instanceof StarSelector ? item.columns().length : 1),
+      0,
+    );
+  }
+
+  /** Uses this query as a table source or aliased scalar subquery. */
+  as<A extends string>(alias: A): SubquerySource<Row, A> & SubqueryColumns<Row, A> {
+    if (alias.trim() === "") {
+      throw new SqlBuildError("alias must not be empty");
+    }
+    return new SubquerySource(this, alias) as SubquerySource<Row, A> & SubqueryColumns<Row, A>;
+  }
+
+  /** @internal The output columns of this query's selection. */
+  projectedColumns(): { key: string; name: string }[] {
+    const projected: { key: string; name: string }[] = [];
+
+    for (const item of this.state.selects) {
+      if (item instanceof StarSelector) {
+        for (const column of item.columns()) {
+          projected.push({ key: snakeCase(column.key), name: column.name });
+        }
+      } else if (item instanceof AliasedExpression) {
+        projected.push({ key: item.alias, name: item.alias });
+      } else if (isColumn(item)) {
+        projected.push({ key: snakeCase(item.key), name: item.name });
+      } else if (item instanceof SubquerySource) {
+        projected.push({ key: item.alias, name: item.alias });
+      } else {
+        projected.push({ key: "value", name: "value" });
+      }
+    }
+
+    return projected;
   }
 
   render(ctx: RenderContext): string {
+    return this.renderStatement(ctx, false);
+  }
+
+  toSql(dialect: Dialect = postgres): { sql: string; params: Record<string, unknown> } {
+    const ctx = new RenderContext(dialect);
+    const sql = this.render(ctx);
+    return { sql, params: ctx.params };
+  }
+
+  /** Returns the SQL formatted across multiple indented lines for debugging. */
+  toPrettySql(dialect: Dialect = postgres): string {
+    const ctx = new RenderContext(dialect);
+    return this.renderStatement(ctx, true);
+  }
+
+  private renderStatement(ctx: RenderContext, pretty: boolean): string {
     this.assertComplete();
 
-    const parts: string[] = [];
-    const selections =
-      this.state.selects.length > 0
-        ? this.state.selects.map((item) => item.render(ctx)).join(", ")
-        : "*";
+    if (this.state.selects.length === 0) {
+      throw new SqlBuildError("query must select at least one column");
+    }
 
-    parts.push(`select ${this.state.distinct ? "distinct " : ""}${selections}`);
-    parts.push(`from ${this.state.from.renderSource(ctx)}`);
+    const parts: string[] = [];
+    const ctePrefix = this.renderCtes(ctx, pretty);
+    if (ctePrefix) {
+      parts.push(ctePrefix);
+    }
+
+    const clauses: string[] = [];
+    let selectHead = "select";
+    if (this.state.distinctOn.length > 0) {
+      selectHead += ` distinct on (${renderAll(ctx, this.state.distinctOn, ", ")})`;
+    } else if (this.state.distinct) {
+      selectHead += " distinct";
+    }
+
+    const selections = this.state.selects.map((item) =>
+      item instanceof SubquerySource ? item.renderSource(ctx) : item.render(ctx),
+    );
+    clauses.push(`${selectHead} ${pretty ? selections.join(",\n  ") : selections.join(", ")}`);
+    clauses.push(`from ${this.state.from.renderSource(ctx)}`);
 
     for (const join of this.state.joins) {
-      parts.push(renderJoin(ctx, join));
+      clauses.push(renderJoin(ctx, join));
     }
-
     if (this.state.wheres.length > 0) {
-      parts.push(`where ${renderAll(ctx, this.state.wheres, " and ")}`);
+      clauses.push(`where ${renderAll(ctx, this.state.wheres, " and ")}`);
     }
     if (this.state.groups.length > 0) {
-      parts.push(`group by ${renderAll(ctx, this.state.groups, ", ")}`);
+      clauses.push(`group by ${renderAll(ctx, this.state.groups, ", ")}`);
     }
     if (this.state.havings.length > 0) {
-      parts.push(`having ${renderAll(ctx, this.state.havings, " and ")}`);
+      clauses.push(`having ${renderAll(ctx, this.state.havings, " and ")}`);
     }
+
+    parts.push(clauses.join(pretty ? "\n" : " "));
+
+    for (const operation of this.state.setOperations) {
+      parts.push(`${operation.kind} (${operation.query.render(ctx)})`);
+    }
+
     if (this.state.orders.length > 0) {
       parts.push(
         `order by ${this.state.orders
@@ -267,13 +480,18 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
       parts.push(`offset ${this.state.offset}`);
     }
 
-    return parts.join(" ");
+    return parts.join(pretty ? "\n" : " ");
   }
 
-  toSql(dialect: Dialect = postgres): { sql: string; params: Record<string, unknown> } {
-    const ctx = new RenderContext(dialect);
-    const sql = this.render(ctx);
-    return { sql, params: ctx.params };
+  private renderCtes(ctx: RenderContext, pretty: boolean): string | undefined {
+    if (this.state.ctes.length === 0) {
+      return undefined;
+    }
+
+    const ctes = this.state.ctes.map(
+      (cte) => `${ctx.quote(cte.name)} as (${cte.query.render(ctx)})`,
+    );
+    return pretty ? `with ${ctes.join(",\n")}` : `with ${ctes.join(", ")}`;
   }
 
   /**
@@ -292,15 +510,20 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
 
     if (
       this.state.distinct ||
+      this.state.distinctOn.length > 0 ||
       this.state.groups.length > 0 ||
       this.state.havings.length > 0 ||
+      this.state.setOperations.length > 0 ||
       this.state.limit !== undefined ||
       this.state.offset !== undefined
     ) {
       return `select count(*) from (${this.render(ctx)}) as ${ctx.quote("count")}`;
     }
 
-    const parts = ["select count(*)", `from ${this.state.from.renderSource(ctx)}`];
+    const ctePrefix = this.renderCtes(ctx, false);
+    const parts = ctePrefix
+      ? [ctePrefix, "select count(*)", `from ${this.state.from.renderSource(ctx)}`]
+      : ["select count(*)", `from ${this.state.from.renderSource(ctx)}`];
 
     for (const join of this.state.joins) {
       parts.push(renderJoin(ctx, join));
@@ -313,12 +536,23 @@ export class SqlQuery<Row = EmptyRow> implements SqlNode {
   }
 }
 
-/** A subquery exposed as a table source. */
-export class SubquerySource implements TableSource {
+/** A subquery exposed as a table source or aliased scalar expression. */
+export class SubquerySource<Row = unknown, Alias extends string = string>
+  implements TableSource, SqlNode
+{
+  declare readonly __scalarAlias: Alias;
+  declare readonly __scalarType?: Row[keyof Row];
+  declare readonly __tableName?: Alias;
+
   constructor(
-    private readonly query: SqlQuery<unknown>,
-    readonly alias: string,
-  ) {}
+    private readonly query: SqlQuery<Row>,
+    readonly alias: Alias,
+  ) {
+    for (const projected of query.projectedColumns()) {
+      const column = new SqlCol<unknown, string>(this, projected.name, projected.key);
+      (this as unknown as Record<string, unknown>)[projected.key] = column;
+    }
+  }
 
   qualifiedName(ctx: RenderContext): string {
     return ctx.quote(this.alias);
@@ -326,6 +560,10 @@ export class SubquerySource implements TableSource {
 
   referenceName(): string {
     return this.alias;
+  }
+
+  render(ctx: RenderContext): string {
+    return this.query.render(ctx);
   }
 
   renderSource(ctx: RenderContext): string {

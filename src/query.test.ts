@@ -1,10 +1,12 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { and, exists, not, or } from "./conditions";
 import { SqlBuildError } from "./errors";
+import { partitionBy } from "./expression";
 import { avg, cast, coalesce, count, countDistinct, max, min, sum } from "./functions";
 import type { SqlQuery } from "./query";
 import { raw, sql } from "./raw";
 import { col, table } from "./table";
+import type { SqlCol } from "./table";
 
 type RowOfQuery<Q> = Q extends SqlQuery<infer R> ? R : never;
 
@@ -34,7 +36,7 @@ describe("SqlQuery", () => {
 
     expect(query.toSql()).toEqual({
       sql:
-        'select "users".* from "users" ' +
+        'select "users"."id", "users"."name", "users"."type_id" from "users" ' +
         'left join "user_types" on "user_types"."id" = "users"."type_id" ' +
         'where "users"."id" = :users_id',
       params: { users_id: 10 },
@@ -282,6 +284,24 @@ describe("SqlQuery", () => {
     });
   });
 
+  it("counts distinctOn and set operation results through a subquery", () => {
+    const distinctOn = users.select(users.id).distinctOn(users.typeId);
+
+    expect(distinctOn.toCountSql().sql).toBe(
+      "select count(*) from " +
+        '(select distinct on ("users"."type_id") "users"."id" from "users") as "count"',
+    );
+
+    const left = users.select(users.id);
+    const right = users.select(users.id);
+
+    expect(left.union(right).toCountSql().sql).toBe(
+      "select count(*) from " +
+        '(select "users"."id" from "users" ' +
+        'union (select "users"."id" from "users")) as "count"',
+    );
+  });
+
   it("supports cross joins without on()/using()", () => {
     const query = users.select(users.id).crossJoin(userTypes).where(users.id.eq(1));
 
@@ -371,6 +391,105 @@ describe("SqlQuery", () => {
       params: {},
     });
   });
+
+  it("supports distinctOn()", () => {
+    const query = users
+      .select(users.id, users.typeId)
+      .distinctOn(users.typeId)
+      .orderBy(users.typeId);
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select distinct on ("users"."type_id") "users"."id", "users"."type_id" ' +
+        'from "users" order by "users"."type_id" asc',
+      params: {},
+    });
+
+    expect(users.select(users.id).distinctOn(users.typeId.as("t")).toSql().sql).toBe(
+      'select distinct on ("users"."type_id") "users"."id" from "users"',
+    );
+  });
+
+  it("supports CTEs", () => {
+    const recent = users.select(users.id).where(users.id.gt(0));
+    const active = userTypes.select(userTypes.id);
+    const query = users
+      .select(users.id)
+      .with("recent", recent)
+      .with("active", active)
+      .where(users.id.eq(1));
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'with "recent" as ' +
+        '(select "users"."id" from "users" where "users"."id" > :users_id), ' +
+        '"active" as (select "user_types"."id" from "user_types") ' +
+        'select "users"."id" from "users" where "users"."id" = :users_id_2',
+      params: { users_id: 0, users_id_2: 1 },
+    });
+  });
+
+  it("supports set operations", () => {
+    const left = users.select(users.id).where(users.id.gt(0));
+    const right = users.select(users.id).where(users.id.lt(0));
+
+    expect(left.union(right).orderBy(users.id).toSql()).toEqual({
+      sql:
+        'select "users"."id" from "users" where "users"."id" > :users_id ' +
+        'union (select "users"."id" from "users" where "users"."id" < :users_id_2) ' +
+        'order by "users"."id" asc',
+      params: { users_id: 0, users_id_2: 0 },
+    });
+
+    expect(left.unionAll(right).toSql().sql).toContain("union all (select");
+    expect(left.intersect(right).toSql().sql).toContain("intersect (select");
+    expect(left.except(right).toSql().sql).toContain("except (select");
+  });
+
+  it("supports window functions", () => {
+    const query = users.select(
+      users.typeId,
+      count(users.id).over(partitionBy(users.typeId)).as("total"),
+      sum(users.id).over(partitionBy(users.typeId).orderBy(users.id, "desc")).as("running"),
+    );
+
+    expect(query.toSql().sql).toBe(
+      'select "users"."type_id", ' +
+        'count("users"."id") over (partition by "users"."type_id") as "total", ' +
+        'sum("users"."id") over ' +
+        '(partition by "users"."type_id" order by "users"."id" desc) as "running" ' +
+        'from "users"',
+    );
+  });
+
+  it("supports empty and direct window partitions", () => {
+    expect(users.select(count(users.id).over().as("total")).toSql().sql).toBe(
+      'select count("users"."id") over () as "total" from "users"',
+    );
+    expect(users.select(count(users.id).over(users.typeId).as("total")).toSql().sql).toBe(
+      'select count("users"."id") over (partition by "users"."type_id") as "total" from "users"',
+    );
+  });
+
+  it("formats SQL with toPrettySql()", () => {
+    const query = users
+      .select(users.id, users.name)
+      .leftJoin(userTypes)
+      .on(userTypes.id, users.typeId)
+      .where(users.id.eq(1))
+      .orderBy(users.name, "desc")
+      .limit(10);
+
+    expect(query.toPrettySql()).toBe(
+      'select "users"."id",\n' +
+        '  "users"."name"\n' +
+        'from "users"\n' +
+        'left join "user_types" on "user_types"."id" = "users"."type_id"\n' +
+        'where "users"."id" = :users_id\n' +
+        'order by "users"."name" desc\n' +
+        "limit 10",
+    );
+  });
 });
 
 describe("removeColumn()", () => {
@@ -411,7 +530,9 @@ describe("removeColumn()", () => {
   it("expands only the matching star across multiple tables", () => {
     const query = users.select(users.star, userTypes.star).removeColumn(userTypes.id);
 
-    expect(query.toSql().sql).toBe('select "users".*, "user_types"."name" from "users"');
+    expect(query.toSql().sql).toBe(
+      'select "users"."id", "users"."name", "users"."type_id", "user_types"."name" from "users"',
+    );
   });
 
   it("preserves filters after removing a column", () => {
@@ -444,6 +565,153 @@ describe("removeColumn()", () => {
     const query = users.select(users.id);
 
     expect(() => query.removeColumn(users.id)).toThrow(/no selected columns/);
+  });
+});
+
+describe("subquery ergonomics", () => {
+  it("selects aliased scalar subqueries", () => {
+    const adminType = userTypes.select(userTypes.id).where(userTypes.name.eq("admin"));
+    const query = users.select(users.id, adminType.as("admin_id"));
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select "users"."id", ' +
+        '(select "user_types"."id" from "user_types" ' +
+        'where "user_types"."name" = :user_types_name) as "admin_id" from "users"',
+      params: { user_types_name: "admin" },
+    });
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{ id: number; admin_id: number }>();
+  });
+
+  it("exposes projected columns on aliased subqueries", () => {
+    const recent = users.select(users.id, users.name).as("recent");
+
+    expectTypeOf(recent.id).toEqualTypeOf<SqlCol<number, "id", "recent">>();
+    expectTypeOf(recent.name).toEqualTypeOf<SqlCol<string, "name", "recent">>();
+
+    const starred = users.select(users.star).as("starred");
+
+    expectTypeOf(starred.type_id).toEqualTypeOf<SqlCol<number, "type_id", "starred">>();
+
+    const query = users
+      .select(users.id, recent.name)
+      .innerJoin(recent)
+      .on(recent.id, users.id)
+      .where(recent.id.gt(0));
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select "users"."id", "recent"."name" from "users" ' +
+        'inner join (select "users"."id", "users"."name" from "users") as "recent" ' +
+        'on "recent"."id" = "users"."id" where "recent"."id" > :recent_id',
+      params: { recent_id: 0 },
+    });
+  });
+
+  it("types scalar subquery comparisons", () => {
+    const idQuery = userTypes.select(userTypes.id);
+    const nameQuery = userTypes.select(userTypes.name);
+
+    expect(users.typeId.eq(idQuery)).toBeTruthy();
+    expect(users.typeId.in(idQuery)).toBeTruthy();
+
+    // @ts-expect-error a string scalar subquery cannot be compared to a number column
+    users.typeId.eq(nameQuery);
+    // @ts-expect-error a string scalar subquery cannot be used in a number IN list
+    users.typeId.in(nameQuery);
+  });
+
+  it("uses row keys for projected columns with explicit SQL names", () => {
+    const legacy = table("legacy", { legacyId: col<number>("weird_id") });
+    const recent = legacy.select(legacy.legacyId).as("recent");
+
+    expectTypeOf(recent.legacy_id).toEqualTypeOf<SqlCol<number, "legacy_id", "recent">>();
+    expect(recent.legacy_id.name).toBe("weird_id");
+  });
+
+  it("rejects empty subquery aliases", () => {
+    expect(() => users.select(users.id).as("")).toThrow(/alias must not be empty/);
+  });
+});
+
+describe("join nullability", () => {
+  it("nullifies columns selected from left-joined tables", () => {
+    const query = users
+      .select(users.id, users.name)
+      .leftJoin(addresses)
+      .on(addresses.userId, users.id)
+      .select(addresses.line1);
+
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{
+      id: number;
+      name: string;
+      line1: string | null;
+    }>();
+  });
+
+  it("nullifies star columns from left-joined tables", () => {
+    const query = users
+      .select(users.id)
+      .leftJoin(addresses)
+      .on(addresses.userId, users.id)
+      .select(addresses.star);
+
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{
+      id: number;
+      user_id: number | null;
+      line1: string | null;
+    }>();
+  });
+
+  it("nullifies preserved-side columns on right joins", () => {
+    const query = users
+      .select(users.id, users.name)
+      .rightJoin(addresses)
+      .on(addresses.userId, users.id)
+      .select(addresses.line1);
+
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{
+      id: number | null;
+      name: string | null;
+      line1: string;
+    }>();
+  });
+
+  it("nullifies both sides on full joins", () => {
+    const query = users
+      .select(users.id)
+      .fullJoin(addresses)
+      .on(addresses.userId, users.id)
+      .select(addresses.line1);
+
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{
+      id: number | null;
+      line1: string | null;
+    }>();
+  });
+
+  it("keeps inner and cross joins non-nullable", () => {
+    const inner = users
+      .select(users.id)
+      .innerJoin(addresses)
+      .on(addresses.userId, users.id)
+      .select(addresses.line1);
+
+    expectTypeOf<RowOfQuery<typeof inner>>().toExtend<{ id: number; line1: string }>();
+
+    const crossed = users.select(users.id).crossJoin(addresses).select(addresses.line1);
+
+    expectTypeOf<RowOfQuery<typeof crossed>>().toExtend<{ id: number; line1: string }>();
+  });
+
+  it("marks overlapping star keys explicitly", () => {
+    const sameTypes = users.select(users.star, userTypes.star);
+    expectTypeOf<RowOfQuery<typeof sameTypes>["id"]>().toEqualTypeOf<number>();
+
+    const conflicting = table("conflicting", { id: col<string>() });
+    const differentTypes = users.select(users.star, conflicting.star);
+
+    expectTypeOf<RowOfQuery<typeof differentTypes>["id"]>().toEqualTypeOf<never>();
   });
 });
 
@@ -498,5 +766,23 @@ describe("build-time validation", () => {
   it("accepts raw() text with matching placeholder counts", () => {
     expect(() => raw("now()")).not.toThrow();
     expect(() => raw("? = ?", 1, 2)).not.toThrow();
+  });
+
+  it("rejects empty distinctOn() and partitionBy() lists", () => {
+    expect(() => users.select(users.id).distinctOn()).toThrow(/at least one column/);
+    expect(() => partitionBy()).toThrow(/at least one column/);
+  });
+
+  it("rejects empty CTE names", () => {
+    const query = users.select(users.id);
+
+    expect(() => query.with("", query)).toThrow(/must not be empty/);
+  });
+
+  it("rejects set operations with mismatched column counts", () => {
+    const one = users.select(users.id);
+    const two = users.select(users.id, users.name);
+
+    expect(() => one.union(two)).toThrow(/matching column counts \(1 vs 2\)/);
   });
 });

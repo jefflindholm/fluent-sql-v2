@@ -27,7 +27,7 @@ const finance = table("finance", {
 });
 
 describe("SqlQuery", () => {
-  it("builds the original spec example", () => {
+  it("simple test for removing a column", () => {
      const query = business.select(business.star).removeColumn(business.taxId);
      expect(query.toSql()).toEqual({
       sql:
@@ -43,10 +43,9 @@ describe("SqlQuery", () => {
       userTypeId: col<number>(),
       businessId: col<number>(),
       codeName:  col<string>(),
-      remove: col<string>(),
     });
 
-    const query = user.select(user.star).removeColumn(user.remove)
+    const query = user.select(user.star);
 
     expect(query.toSql().sql).toBe(
       'select "user"."id", '+
