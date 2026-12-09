@@ -433,6 +433,9 @@ export class SqlQuery<
     const clauses: string[] = [];
     let selectHead = "select";
     if (this.state.distinctOn.length > 0) {
+      if (ctx.dialect.supportsDistinctOn === false) {
+        throw new SqlBuildError(`distinctOn() is not supported by the ${ctx.dialect.name} dialect`);
+      }
       selectHead += ` distinct on (${renderAll(ctx, this.state.distinctOn, ", ")})`;
     } else if (this.state.distinct) {
       selectHead += " distinct";
@@ -463,21 +466,36 @@ export class SqlQuery<
       parts.push(`${operation.kind} (${operation.query.render(ctx)})`);
     }
 
-    if (this.state.orders.length > 0) {
+    const hasOrderBy = this.state.orders.length > 0;
+    if (hasOrderBy) {
       parts.push(
         `order by ${this.state.orders
           .map((order) => {
+            if (order.nulls && ctx.dialect.supportsNullsOrdering === false) {
+              throw new SqlBuildError(
+                `nulls ${order.nulls} is not supported by the ${ctx.dialect.name} dialect`,
+              );
+            }
             const suffix = order.nulls ? ` nulls ${order.nulls}` : "";
             return `${order.expression.render(ctx)} ${order.direction}${suffix}`;
           })
           .join(", ")}`,
       );
     }
-    if (this.state.limit !== undefined) {
-      parts.push(`limit ${this.state.limit}`);
+
+    const pagination = ctx.dialect.pagination?.(this.state.limit, this.state.offset, hasOrderBy);
+    if (pagination?.orderBy) {
+      parts.push(pagination.orderBy);
     }
-    if (this.state.offset !== undefined) {
-      parts.push(`offset ${this.state.offset}`);
+    if (pagination?.clause) {
+      parts.push(pagination.clause);
+    } else {
+      if (this.state.limit !== undefined) {
+        parts.push(`limit ${this.state.limit}`);
+      }
+      if (this.state.offset !== undefined) {
+        parts.push(`offset ${this.state.offset}`);
+      }
     }
 
     return parts.join(pretty ? "\n" : " ");
@@ -572,6 +590,10 @@ export class SubquerySource<Row = unknown, Alias extends string = string>
 }
 
 function renderJoin(ctx: RenderContext, join: JoinClause): string {
+  if (join.kind === "full" && ctx.dialect.supportsFullJoin === false) {
+    throw new SqlBuildError(`full join is not supported by the ${ctx.dialect.name} dialect`);
+  }
+
   const head = `${join.kind} join ${join.table.renderSource(ctx)}`;
   if (join.kind === "cross") {
     if (join.on || join.using) {

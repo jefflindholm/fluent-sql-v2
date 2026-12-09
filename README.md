@@ -647,7 +647,27 @@ users
 
 ## Dialect seam
 
-The default dialect is `postgres`. A dialect controls identifier quoting and placeholder formatting:
+The library ships with `postgres` (the default), `sqlite` / `sqlite3`, `mysql`, and `mssql` / `sqlserver`.
+
+```ts
+import { mssql, mysql, postgres, sqlite } from "fluent-sql";
+
+query.toSql();         // postgres
+query.toSql(sqlite);   // sqlite
+query.toSql(mysql);    // MySQL
+query.toSql(mssql);    // Microsoft SQL Server
+```
+
+Dialect differences:
+
+| Dialect | Identifiers | Placeholders | Notes |
+| --- | --- | --- | --- |
+| `postgres` | `"name"` | `:name` | Supports `ILIKE` and `DISTINCT ON` |
+| `sqlite` | `"name"` | `:name` | `ILIKE` → `LIKE`; rejects `DISTINCT ON` |
+| `mysql` | `` `name` `` | `:name` | `ILIKE` → `LIKE`; rejects `DISTINCT ON`, `NULLS FIRST/LAST`, and `FULL JOIN`; uses `LIMIT`/`OFFSET` |
+| `mssql` | `[name]` | `@name` | `ILIKE` → `LIKE`; rejects `DISTINCT ON` and `NULLS FIRST/LAST`; `limit`/`offset` render as `OFFSET ... FETCH NEXT ...` |
+
+A dialect controls identifier quoting, placeholder formatting, and optional syntax differences:
 
 ```ts
 import type { Dialect } from "fluent-sql";
@@ -656,6 +676,18 @@ const dialect: Dialect = {
   name: "postgres",
   quoteIdentifier: (identifier) => `"${identifier.replace(/"/g, '""')}"`,
   placeholder: (name) => `:${name}`,
+  // Optional:
+  ilike: (left, right) => `${left} ilike ${right}`,
+  supportsDistinctOn: true,
+  supportsNullsOrdering: true,
+  supportsFullJoin: true,
+  pagination: (limit, offset) => {
+    if (limit === undefined && offset === undefined) return undefined;
+    const parts: string[] = [];
+    if (limit !== undefined) parts.push(`limit ${limit}`);
+    if (offset !== undefined) parts.push(`offset ${offset}`);
+    return { clause: parts.join(" ") };
+  },
 };
 
 query.toSql(dialect);

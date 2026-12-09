@@ -533,9 +533,18 @@ export function div(left: SqlNode, right: unknown): SqlExpression<number> {
 
 export function comparison(left: SqlNode, operator: string, right: unknown): SqlCondition {
   const name = parameterName(left);
-  return new SqlCondition(
-    (ctx) => `${left.render(ctx)} ${operator} ${renderValue(ctx, right, name)}`,
-  );
+  return new SqlCondition((ctx) => {
+    const leftSql = left.render(ctx);
+    const rightSql = renderValue(ctx, right, name);
+
+    if (operator === "ilike") {
+      return ctx.dialect.ilike
+        ? ctx.dialect.ilike(leftSql, rightSql)
+        : `${leftSql} ilike ${rightSql}`;
+    }
+
+    return `${leftSql} ${operator} ${rightSql}`;
+  });
 }
 
 export function isNullComparison(left: SqlNode, negate: boolean): SqlCondition {

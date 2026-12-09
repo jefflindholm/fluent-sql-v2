@@ -257,7 +257,11 @@ query.toSql();
 ### Dialect seam
 
 - A `Dialect` interface abstracts identifier quoting, placeholder naming/formatting, and dialect-specific syntax (e.g. `LIMIT` vs `TOP`, `ILIKE`).
-- v1 ships a `postgres` dialect; the interface leaves room for MySQL/SQLite/MSSQL later.
+- `postgres` is the default; `sqlite` / `sqlite3`, `mysql`, and `mssql` / `sqlserver` are also available.
+- SQLite translates `ILIKE` to `LIKE` and rejects `DISTINCT ON`.
+- MySQL uses backtick identifiers, translates `ILIKE` to `LIKE`, and rejects `DISTINCT ON`, `NULLS FIRST/LAST`, and `FULL JOIN`.
+- MSSQL uses `[bracketed]` identifiers and `@name` placeholders, translates `ILIKE` to `LIKE`, rejects `DISTINCT ON` and `NULLS FIRST/LAST`, and renders pagination as `OFFSET ... FETCH NEXT ...`.
+- Optional dialect hooks (`ilike`, `supportsDistinctOn`, `supportsNullsOrdering`, `supportsFullJoin`, `pagination`) leave room for more databases later.
 
 ## Typing
 
@@ -311,9 +315,12 @@ Order of work after the v1 core:
    — [x] set operations, CTEs, window functions, `distinctOn`, `toPrettySql`.
 3. **Subquery ergonomics** 
    — [x] scalar subqueries in `SELECT`, scalar comparison typing, projected columns on `SubquerySource`.
-4. **Expression library** — [x] arithmetic, `CASE`, string/date functions, `ANY`/`ALL`, `NULLIF`/`GREATEST`/`LEAST`.
-5. **Typing** — [x] outer-join nullability (`| null`), overlapping `star` keys.
-6. **Second dialect**: SQLite or MySQL; extend the dialect seam for clause syntax.
+4. **Expression library** 
+   — [x] arithmetic, `CASE`, string/date functions, `ANY`/`ALL`, `NULLIF`/`GREATEST`/`LEAST`.
+5. **Typing** 
+   — [x] outer-join nullability (`| null`), overlapping `star` keys.
+6. **Second dialect** 
+   — [x] SQLite, MySQL, and Microsoft SQL Server; dialect seam extended for `ILIKE`, `DISTINCT ON`, null ordering, full joins, and pagination syntax.
 
 ## Open questions
 

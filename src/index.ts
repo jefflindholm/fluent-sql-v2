@@ -10,7 +10,7 @@ export {
   or,
   SqlCondition,
 } from "./conditions";
-export { postgres } from "./dialect";
+export { mssql, mysql, postgres, sqlite, sqlite3, sqlServer, sqlserver } from "./dialect";
 export type { Dialect } from "./dialect";
 export { SqlBuildError } from "./errors";
 export {
