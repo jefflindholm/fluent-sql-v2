@@ -85,7 +85,8 @@ Rules:
 - `table(name, columns)` returns a `SqlTable<Row>` where `Row` is inferred from the column declarations.
 - Each column is a `SqlCol<T>` exposing comparison/operator methods.
 - `table.star` is a special selector that expands to every column of the table (never `table.*`) and yields the full `Row` type.
-- Column SQL name is derived from the property key by converting camelCase to snake_case (`typeId` → `"type_id"`, `userId` → `"user_id"`, `line1` → `"line1"`). An explicit name overrides it: `col<number>("legacy_id")`.
+- Column SQL name is derived from the property key by converting camelCase to snake_case (`typeId` → `"type_id"`, `userId` → `"user_id"`, `line1` → `"line1"`). Acronym runs stay together and split before a trailing word: `userID` → `"user_id"`, `ID` → `"id"`, `URLValue` → `"url_value"`, `HTMLParser` → `"html_parser"`. The type-level `SnakeCase` and the runtime conversion are the same algorithm, so inferred row keys always match rendered column names. An explicit name overrides it: `col<number>("legacy_id")`.
+- Column keys are attached as properties of the table (and, for subquery sources, of the aliased query). A key that is empty, or that would shadow an existing member of the table/subquery object (for example `as`, `select`, `star`, `columns`, `render`, `alias`, or `toString`), throws `SqlBuildError` at definition time instead of silently overwriting the member. The same applies to projected columns of a subquery used as a table source: duplicate projected keys (including two unaliased expressions, which both project as `value`) throw when the subquery is aliased.
 - A table also acts as the entry point for a query (see "Query entry").
 - `table.columns()` and `table.star.columns()` return the table's columns in display order: id-style columns (`id`, `<table>id`, or snake-cased `<table>_id`) first, then all remaining columns alphabetically.
 - Tables support aliasing for self-joins and disambiguation: `users.as("manager")` returns an aliased table whose columns still render against the alias.
@@ -125,6 +126,7 @@ const q = users.select(users.id, users.name);
 - Tables use `.as("alias")`: `users.as("u")` renders `from "users" as "u"`, and its columns render as `"u"."id"`. The aliased table keeps the original column types, so it works for self-joins.
 - Queries used as table sources alias via `query.as("recent")`.
 - Aliases must be non-empty; an empty alias throws `SqlBuildError` at build time.
+- An alias is output-only: composing an aliased expression inside another expression strips the alias. That covers comparisons and other operators, arithmetic, `over(...)` (alias first, then `over`, then re-alias to rename), function arguments, `CASE` conditions and values, `where`/`having` conditions, and the `and`/`or`/`not` helpers. Applying `.as()` to an already-aliased expression keeps only the latest alias. Parameter naming also uses the unaliased column, so `users.name.as("n").eq("x")` binds `:users_name`, not an anonymous parameter.
 
 ### Filtering
 
@@ -148,7 +150,7 @@ const q = users.select(users.id, users.name);
 
 ### Ordering & pagination
 
-- `orderBy(col, "asc" | "desc")` (aliases are stripped), with optional null ordering (`nullsFirst` / `nullsLast`).
+- `orderBy(col, "asc" | "desc")` (aliases are stripped), with optional null ordering as a third argument: `orderBy(col, "asc", "first" | "last")`.
 - `limit(n)`, `offset(n)`.
 
 ### Deduplication
@@ -186,6 +188,7 @@ const q = users.select(users.id, users.name);
 
 - `raw(text, ...values)` with `?` placeholders for quick escape hatches. The number of placeholders must match the number of values.
 - A tagged-template `sql\`...\`` helper that interpolates expressions as identifiers/SQL and plain values as bound parameters.
+- Both helpers convert every interpolated/value argument through one rule: expressions render as bare SQL with any alias stripped, queries and aliased subqueries render as parenthesized scalar subqueries, and plain values are bound as parameters. Expression and query objects are therefore never bound into `params`.
 
 ## Conditions & operators
 
@@ -202,7 +205,7 @@ Column comparison methods on `SqlCol<T>`:
 
 Rules:
 
-- If the right-hand side is a `SqlCol`, it is rendered as an identifier; if it is a query, it renders as a parenthesized scalar subquery; otherwise it is bound as a named parameter (e.g. `:users_id`).
+- If the right-hand side is a `SqlCol`, it is rendered as an identifier (any alias on it is stripped); if it is a query, it renders as a parenthesized scalar subquery; otherwise it is bound as a named parameter (e.g. `:users_id`). The same conversion applies to function arguments and to expression values in `IN` lists, `BETWEEN` bounds, arithmetic, and `CASE` branches.
 - Boolean composition uses standalone helpers: `and(a, b)`, `or(a, b)`, `not(a)`, with correct parenthesization/precedence.
 - Conditions from repeated `where` calls are joined with `AND`.
 - Subquery predicates use standalone helpers: `exists(query)` / `notExists(query)`.
@@ -288,7 +291,8 @@ const q = users
 Invalid queries throw **at build time**, on the offending builder call:
 
 - Joining without completing `on`/`using` before the next clause.
-- Missing `FROM`/selection, unknown column, ambiguous column, empty `IN` list.
+- Rendering a query with no selection, an empty `IN` list or `using()` column list, and empty aliases, CTE names, or column keys.
+- Column keys (on tables) and projected column keys (on aliased subqueries used as table sources) that collide with a reserved member name or with each other.
 - Errors use a dedicated `SqlBuildError` (or subclass) with a descriptive message.
 
 ## Project & tooling
@@ -321,6 +325,12 @@ Order of work after the v1 core:
    — [x] outer-join nullability (`| null`), overlapping `star` keys.
 6. **Second dialect** 
    — [x] SQLite, MySQL, and Microsoft SQL Server; dialect seam extended for `ILIKE`, `DISTINCT ON`, null ordering, full joins, and pagination syntax.
+7. **Correctness hardening**
+   — [x] Type-level and runtime `snake_case` conversion agree on acronyms/initialisms (`userID`, `URLValue`).
+   — [x] Composing an aliased expression (comparisons, arithmetic, `over()`, function arguments, `where`/`having`, `CASE`) strips the alias instead of emitting invalid SQL; repeated `.as()` keeps only the latest alias.
+   — [x] One value-to-node conversion for function arguments, `raw()`, and the `sql` tag: expressions render bare, subqueries render parenthesized, plain values bind — objects are never bound as parameters.
+   — [x] Table column keys and subquery projected keys that would shadow reserved members (or duplicate each other) throw `SqlBuildError` at build time.
+   — [x] Removed the leftover `src/old.test.ts` scratch file that broke `typecheck`/`lint` in CI.
 
 ## Open questions
 

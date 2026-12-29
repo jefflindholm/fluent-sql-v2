@@ -1,5 +1,5 @@
 import { SqlBuildError } from "./errors";
-import { SqlCondition } from "./expression";
+import { SqlCondition, unwrapAlias } from "./expression";
 import type { SqlNode } from "./expression";
 
 export {
@@ -19,7 +19,7 @@ export function or(...conditions: SqlCondition[]): SqlCondition {
 }
 
 export function not(condition: SqlCondition): SqlCondition {
-  return new SqlCondition((ctx) => `not (${condition.render(ctx)})`);
+  return new SqlCondition((ctx) => `not (${unwrapAlias(condition).render(ctx)})`);
 }
 
 export function exists(query: SqlNode): SqlCondition {
@@ -35,6 +35,7 @@ function group(operator: "and" | "or", conditions: SqlCondition[]): SqlCondition
     throw new SqlBuildError(`${operator}() requires at least one condition`);
   }
   return new SqlCondition(
-    (ctx) => `(${conditions.map((condition) => condition.render(ctx)).join(` ${operator} `)})`,
+    (ctx) =>
+      `(${conditions.map((condition) => unwrapAlias(condition).render(ctx)).join(` ${operator} `)})`,
   );
 }

@@ -2,7 +2,7 @@ import { describe, expect, expectTypeOf, it } from "vitest";
 import { SqlBuildError } from "./errors";
 import type { SqlQuery } from "./query";
 import type { SqlCol } from "./table";
-import { col, table } from "./table";
+import { col, snakeCase, table } from "./table";
 
 type RowOfQuery<Q> = Q extends SqlQuery<infer R> ? R : never;
 
@@ -16,6 +16,57 @@ describe("table()", () => {
   it("derives snake_case column names from property keys", () => {
     expect(users.typeId.name).toBe("type_id");
     expect(users.name.name).toBe("name");
+  });
+
+  it("converts acronyms and initialisms consistently at runtime and type level", () => {
+    const things = table("things", {
+      userID: col<number>(),
+      URLValue: col<string>(),
+      HTMLParser: col<string>(),
+      myURL: col<string>(),
+      line1: col<string>(),
+      a1B: col<number>(),
+      PascalCase: col<string>(),
+    });
+
+    expect(things.userID.name).toBe("user_id");
+    expect(things.URLValue.name).toBe("url_value");
+    expect(things.HTMLParser.name).toBe("html_parser");
+    expect(things.myURL.name).toBe("my_url");
+    expect(things.line1.name).toBe("line1");
+    expect(things.a1B.name).toBe("a1_b");
+    expect(things.PascalCase.name).toBe("pascal_case");
+
+    expectTypeOf(things.userID).toEqualTypeOf<SqlCol<number, "user_id", "things">>();
+    expectTypeOf(things.URLValue).toEqualTypeOf<SqlCol<string, "url_value", "things">>();
+    expectTypeOf(things.HTMLParser).toEqualTypeOf<SqlCol<string, "html_parser", "things">>();
+
+    const query = things.select(things.star);
+    expectTypeOf<RowOfQuery<typeof query>>().toExtend<{
+      user_id: number;
+      url_value: string;
+      html_parser: string;
+      my_url: string;
+    }>();
+    expect(query.toSql().sql).toContain('"things"."url_value"');
+
+    expect(snakeCase("ID")).toBe("id");
+    expect(snakeCase("")).toBe("");
+    expect(snakeCase("already_snake")).toBe("already_snake");
+  });
+
+  it("rejects column keys that conflict with table members", () => {
+    expect(() => table("bad", { as: col<number>() })).toThrow(/conflicts with a reserved property/);
+    expect(() => table("bad", { star: col<number>() })).toThrow(
+      /conflicts with a reserved property/,
+    );
+    expect(() => table("bad", { select: col<number>() })).toThrow(
+      /conflicts with a reserved property/,
+    );
+    expect(() => table("bad", { columns: col<number>() })).toThrow(
+      /conflicts with a reserved property/,
+    );
+    expect(() => table("bad", { "": col<number>() })).toThrow(/must not be empty/);
   });
 
   it("accepts an explicit column name", () => {

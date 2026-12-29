@@ -95,8 +95,9 @@ export abstract class SqlExpression<T = unknown, Alias extends string | undefine
       window = partitionBy(spec, ...partitions);
     }
 
+    const source = unwrapAlias(this);
     return new CallbackExpression<T>(
-      (ctx) => `${this.render(ctx)} over (${window ? window.render(ctx) : ""})`,
+      (ctx) => `${source.render(ctx)} over (${window ? window.render(ctx) : ""})`,
     );
   }
 
@@ -132,7 +133,7 @@ export abstract class SqlExpression<T = unknown, Alias extends string | undefine
     if (alias.trim() === "") {
       throw new SqlBuildError("alias must not be empty");
     }
-    return new AliasedExpression<T, A>(this, alias);
+    return new AliasedExpression<T, A>(unwrapAlias(this), alias);
   }
 
   eq(value: unknown): SqlCondition {
@@ -214,11 +215,19 @@ export class AliasedExpression<T, A extends string> extends SqlExpression<T, A> 
   render(ctx: RenderContext): string {
     return `${this.source.render(ctx)} as ${ctx.quote(this.alias)}`;
   }
+
+  override parameterName(): string | undefined {
+    return this.inner instanceof SqlExpression ? this.inner.parameterName() : undefined;
+  }
 }
 
 /** Strips `.as(...)` for clauses that cannot contain an alias. */
 export function unwrapAlias(expression: SqlNode): SqlNode {
-  return expression instanceof AliasedExpression ? expression.inner : expression;
+  let node = expression;
+  while (node instanceof AliasedExpression) {
+    node = node.inner;
+  }
+  return node;
 }
 
 interface WindowOrderClause {
@@ -317,12 +326,13 @@ export class CaseBuilder<Current = never> extends SqlExpression<Current> {
     condition: SqlNode,
     ...values: [] | [Next]
   ): CaseBuilder<Current | Next> | CaseThen<Current> {
+    const node = unwrapAlias(condition);
     if (values.length === 0) {
-      return new CaseThen<Current>(this.state, condition);
+      return new CaseThen<Current>(this.state, node);
     }
     return new CaseBuilder<Current | Next>({
       ...this.state,
-      branches: [...this.state.branches, { condition, value: values[0] }],
+      branches: [...this.state.branches, { condition: node, value: values[0] }],
     });
   }
 
@@ -363,11 +373,12 @@ export function caseWhen<Next>(
   condition: SqlNode,
   ...values: [] | [Next]
 ): CaseBuilder<Next> | CaseThen<never> {
+  const node = unwrapAlias(condition);
   if (values.length === 0) {
-    return new CaseThen<never>({ branches: [], hasElse: false }, condition);
+    return new CaseThen<never>({ branches: [], hasElse: false }, node);
   }
   return new CaseBuilder<Next>({
-    branches: [{ condition, value: values[0] }],
+    branches: [{ condition: node, value: values[0] }],
     hasElse: false,
   });
 }
@@ -458,13 +469,65 @@ export function isSqlNode(value: unknown): value is SqlNode {
   );
 }
 
+/** Wraps a node in parentheses, as used for a scalar subquery in a value position. */
+class ParenthesizedNode implements SqlNode {
+  constructor(private readonly node: SqlNode) {}
+
+  render(ctx: RenderContext): string {
+    return `(${this.node.render(ctx)})`;
+  }
+}
+
+/**
+ * Converts any accepted value to a renderable node (the single conversion used
+ * by function arguments, `raw()`/`sql`` interpolation, and comparison operands):
+ * expressions render as bare SQL with any alias stripped, query-like nodes
+ * render parenthesized as scalar subqueries, and plain values are bound as
+ * parameters. Internal leaf nodes (`SqlText`, `BoundValue`, stars, window
+ * specs) render bare.
+ */
+export function valueToNode(value: unknown): SqlNode {
+  if (!isSqlNode(value)) {
+    return new BoundValue(value);
+  }
+  const node = unwrapAlias(value);
+  if (
+    node instanceof SqlExpression ||
+    node instanceof SqlText ||
+    node instanceof BoundValue ||
+    node instanceof StarSelector ||
+    node instanceof WindowSpec
+  ) {
+    return node;
+  }
+  return new ParenthesizedNode(node);
+}
+
+/**
+ * Attaches a column as an own property of `target` (table or subquery source).
+ * Throws when the key is empty or would shadow an existing property or method
+ * (for example `as`, `star`, `render`, or a duplicate projected column), which
+ * would otherwise silently overwrite the member.
+ */
+export function attachColumn(target: object, key: string, value: unknown): void {
+  if (key.trim() === "") {
+    throw new SqlBuildError("column key must not be empty");
+  }
+  if (key in target) {
+    throw new SqlBuildError(`column "${key}" conflicts with a reserved property name`);
+  }
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+}
+
 /** Renders an expression as SQL, binds a plain value, or wraps a subquery. */
 export function renderValue(ctx: RenderContext, value: unknown, name?: string): string {
-  if (value instanceof SqlExpression) {
-    return value.render(ctx);
-  }
   if (isSqlNode(value)) {
-    return `(${value.render(ctx)})`;
+    return valueToNode(value).render(ctx);
   }
   return ctx.bind(value, name);
 }
@@ -500,7 +563,7 @@ function renderArithmeticOperand(ctx: RenderContext, value: unknown, name?: stri
 }
 
 function arithmetic(left: SqlNode, operator: string, right: unknown): SqlExpression<number> {
-  return new ArithmeticExpression(left, operator, right);
+  return new ArithmeticExpression(unwrapAlias(left), operator, right);
 }
 
 export function add(left: SqlNode, right: unknown): SqlExpression<number> {
@@ -532,9 +595,10 @@ export function div(left: SqlNode, right: unknown): SqlExpression<number> {
 }
 
 export function comparison(left: SqlNode, operator: string, right: unknown): SqlCondition {
-  const name = parameterName(left);
+  const leftNode = unwrapAlias(left);
+  const name = parameterName(leftNode);
   return new SqlCondition((ctx) => {
-    const leftSql = left.render(ctx);
+    const leftSql = leftNode.render(ctx);
     const rightSql = renderValue(ctx, right, name);
 
     if (operator === "ilike") {
@@ -548,14 +612,16 @@ export function comparison(left: SqlNode, operator: string, right: unknown): Sql
 }
 
 export function isNullComparison(left: SqlNode, negate: boolean): SqlCondition {
-  return new SqlCondition((ctx) => `${left.render(ctx)} is ${negate ? "not " : ""}null`);
+  const leftNode = unwrapAlias(left);
+  return new SqlCondition((ctx) => `${leftNode.render(ctx)} is ${negate ? "not " : ""}null`);
 }
 
 export function betweenComparison(left: SqlNode, lower: unknown, upper: unknown): SqlCondition {
-  const name = parameterName(left);
+  const leftNode = unwrapAlias(left);
+  const name = parameterName(leftNode);
   return new SqlCondition(
     (ctx) =>
-      `${left.render(ctx)} between ${renderValue(ctx, lower, name)} and ${renderValue(
+      `${leftNode.render(ctx)} between ${renderValue(ctx, lower, name)} and ${renderValue(
         ctx,
         upper,
         name,
@@ -576,12 +642,13 @@ export function inComparison<T>(
     throw new SqlBuildError(`${negate ? "notIn" : "in"}() requires at least one value`);
   }
 
-  const name = parameterName(left);
+  const leftNode = unwrapAlias(left);
+  const name = parameterName(leftNode);
   return new SqlCondition((ctx) => {
     const keyword = negate ? "not in" : "in";
     const right = isSqlNode(values)
-      ? values.render(ctx)
-      : values.map((value) => ctx.bind(value, name)).join(", ");
-    return `${left.render(ctx)} ${keyword} (${right})`;
+      ? unwrapAlias(values).render(ctx)
+      : values.map((value) => renderValue(ctx, value, name)).join(", ");
+    return `${leftNode.render(ctx)} ${keyword} (${right})`;
   });
 }

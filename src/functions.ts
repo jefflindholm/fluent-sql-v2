@@ -1,15 +1,18 @@
 import { SqlBuildError } from "./errors";
-import { BoundValue, CallbackExpression, SqlText, isSqlNode, renderValue } from "./expression";
+import {
+  CallbackExpression,
+  SqlText,
+  isSqlNode,
+  renderValue,
+  unwrapAlias,
+  valueToNode,
+} from "./expression";
 import type { RenderContext, SqlExpression, SqlNode } from "./expression";
 
 class FunctionExpression<T> extends CallbackExpression<T> {
-  constructor(name: string, args: readonly SqlNode[]) {
-    super((ctx) => `${name}(${args.map((arg) => arg.render(ctx)).join(", ")})`);
+  constructor(name: string, args: readonly unknown[]) {
+    super((ctx) => `${name}(${args.map((arg) => valueToNode(arg).render(ctx)).join(", ")})`);
   }
-}
-
-function arg(value: unknown): SqlNode {
-  return isSqlNode(value) ? value : new BoundValue(value);
 }
 
 export function count(expression?: SqlNode): SqlExpression<number> {
@@ -17,7 +20,9 @@ export function count(expression?: SqlNode): SqlExpression<number> {
 }
 
 export function countDistinct(expression: SqlNode): SqlExpression<number> {
-  return new CallbackExpression<number>((ctx) => `count(distinct ${expression.render(ctx)})`);
+  return new CallbackExpression<number>(
+    (ctx) => `count(distinct ${valueToNode(expression).render(ctx)})`,
+  );
 }
 
 export function min<T>(expression: SqlExpression<T>): SqlExpression<T> {
@@ -41,7 +46,9 @@ export function coalesce<T>(...expressions: SqlExpression<T>[]): SqlExpression<T
 }
 
 export function cast<T>(expression: SqlNode, type: string): SqlExpression<T> {
-  return new CallbackExpression<T>((ctx) => `cast(${expression.render(ctx)} as ${type})`);
+  return new CallbackExpression<T>(
+    (ctx) => `cast(${valueToNode(expression).render(ctx)} as ${type})`,
+  );
 }
 
 export function lower(expression: SqlNode): SqlExpression<string> {
@@ -69,10 +76,7 @@ export function length(expression: SqlNode): SqlExpression<number> {
 }
 
 export function concat(...values: unknown[]): SqlExpression<string> {
-  return new FunctionExpression<string>(
-    "concat",
-    values.map((value) => arg(value)),
-  );
+  return new FunctionExpression<string>("concat", values);
 }
 
 export function substring(
@@ -80,9 +84,9 @@ export function substring(
   start: unknown,
   count?: unknown,
 ): SqlExpression<string> {
-  const args = [expression, arg(start)];
+  const args: unknown[] = [expression, start];
   if (count !== undefined) {
-    args.push(arg(count));
+    args.push(count);
   }
   return new FunctionExpression<string>("substring", args);
 }
@@ -92,7 +96,7 @@ export function replace(
   search: unknown,
   replacement: unknown,
 ): SqlExpression<string> {
-  return new FunctionExpression<string>("replace", [expression, arg(search), arg(replacement)]);
+  return new FunctionExpression<string>("replace", [expression, search, replacement]);
 }
 
 export function now(): SqlExpression<Date> {
@@ -109,7 +113,7 @@ export function currentTimestamp(): SqlExpression<Date> {
 
 export function dateTrunc(part: string, expression: SqlNode): SqlExpression<Date> {
   return new CallbackExpression<Date>(
-    (ctx) => `date_trunc(${ctx.bind(part)}, ${expression.render(ctx)})`,
+    (ctx) => `date_trunc(${ctx.bind(part)}, ${valueToNode(expression).render(ctx)})`,
   );
 }
 
@@ -117,32 +121,28 @@ export function extract(part: string, expression: SqlNode): SqlExpression<number
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(part)) {
     throw new SqlBuildError("invalid date part");
   }
-  return new CallbackExpression<number>((ctx) => `extract(${part} from ${expression.render(ctx)})`);
+  return new CallbackExpression<number>(
+    (ctx) => `extract(${part} from ${valueToNode(expression).render(ctx)})`,
+  );
 }
 
 export function nullif<T>(left: SqlNode, right: unknown): SqlExpression<T> {
   return new CallbackExpression<T>(
-    (ctx) => `nullif(${left.render(ctx)}, ${renderValue(ctx, right)})`,
+    (ctx) => `nullif(${valueToNode(left).render(ctx)}, ${renderValue(ctx, right)})`,
   );
 }
 
 export function greatest<T>(...values: unknown[]): SqlExpression<T> {
-  return new FunctionExpression<T>(
-    "greatest",
-    values.map((value) => arg(value)),
-  );
+  return new FunctionExpression<T>("greatest", values);
 }
 
 export function least<T>(...values: unknown[]): SqlExpression<T> {
-  return new FunctionExpression<T>(
-    "least",
-    values.map((value) => arg(value)),
-  );
+  return new FunctionExpression<T>("least", values);
 }
 
 function renderSet(ctx: RenderContext, value: readonly unknown[] | SqlNode): string {
   if (isSqlNode(value)) {
-    return value.render(ctx);
+    return unwrapAlias(value).render(ctx);
   }
   return `array[${value.map((item) => renderValue(ctx, item)).join(", ")}]`;
 }

@@ -1,5 +1,5 @@
 import { SqlBuildError } from "./errors";
-import { BoundValue, CallbackExpression, SqlExpression, SqlText } from "./expression";
+import { CallbackExpression, SqlText, valueToNode } from "./expression";
 import type { SqlExpression as Expression, SqlNode } from "./expression";
 
 class RawExpression<T> extends CallbackExpression<T> {
@@ -9,8 +9,9 @@ class RawExpression<T> extends CallbackExpression<T> {
 }
 
 /**
- * Tagged-template escape hatch. Expressions interpolate as SQL; plain values
- * are bound as parameters.
+ * Tagged-template escape hatch. Expressions and subqueries interpolate as SQL
+ * (subqueries parenthesized, aliases stripped); plain values are bound as
+ * parameters.
  *
  * ```ts
  * sql`lower(${users.name}) = ${"jeff"}`
@@ -27,8 +28,7 @@ export function sql<T = unknown>(
       parts.push(new SqlText(text));
     }
     if (index < values.length) {
-      const value = values[index];
-      parts.push(value instanceof SqlExpression ? value : new BoundValue(value));
+      parts.push(valueToNode(values[index]));
     }
   });
 
@@ -36,7 +36,9 @@ export function sql<T = unknown>(
 }
 
 /**
- * Positional escape hatch using `?` placeholders.
+ * Positional escape hatch using `?` placeholders. Expressions and subqueries
+ * interpolate as SQL (subqueries parenthesized, aliases stripped); plain
+ * values are bound as parameters.
  *
  * ```ts
  * raw("lower(name) = ?", "jeff")
@@ -57,7 +59,7 @@ export function raw<T = unknown>(text: string, ...values: unknown[]): Expression
   for (let index = 0; index < text.length; index += 1) {
     if (text[index] === "?" && valueIndex < values.length) {
       parts.push(new SqlText(text.slice(start, index)));
-      parts.push(new BoundValue(values[valueIndex]));
+      parts.push(valueToNode(values[valueIndex]));
       valueIndex += 1;
       start = index + 1;
     }

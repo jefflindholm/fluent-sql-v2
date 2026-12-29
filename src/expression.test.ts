@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { add, caseExpression, caseWhen } from "./expression";
+import { add, caseExpression, caseWhen, partitionBy } from "./expression";
 import {
   all,
   any,
   concat,
+  count,
   currentDate,
   currentTimestamp,
   dateTrunc,
@@ -66,6 +67,54 @@ describe("expressions", () => {
         p5: "normal",
       },
     });
+  });
+
+  it("strips aliases when aliased expressions are composed", () => {
+    const compared = events.select(events.id).where(events.name.as("n").eq("x"));
+    expect(compared.toSql()).toEqual({
+      sql: 'select "events"."id" from "events" where "events"."name" = :events_name',
+      params: { events_name: "x" },
+    });
+
+    const arithmetic = events.select(
+      events.id.as("i").add(1).as("next"),
+      events.id.add(events.id.as("other")).as("double"),
+    );
+    expect(arithmetic.toSql()).toEqual({
+      sql:
+        'select "events"."id" + :events_id as "next", ' +
+        '"events"."id" + "events"."id" as "double" from "events"',
+      params: { events_id: 1 },
+    });
+
+    const windowed = events.select(
+      count(events.id)
+        .as("ignored")
+        .over(partitionBy(events.name.as("n")))
+        .as("total"),
+    );
+    expect(windowed.toSql().sql).toBe(
+      'select count("events"."id") over (partition by "events"."name") as "total" from "events"',
+    );
+
+    const aliasedCondition = events.select(events.id).where(events.id.eq(1).as("c"));
+    expect(aliasedCondition.toSql().sql).toBe(
+      'select "events"."id" from "events" where "events"."id" = :events_id',
+    );
+
+    const caseQuery = events.select(caseWhen(events.id.gt(1).as("c"), "big").as("size"));
+    expect(caseQuery.toSql()).toEqual({
+      sql: 'select case when "events"."id" > :events_id then :p1 end as "size" from "events"',
+      params: { events_id: 1, p1: "big" },
+    });
+  });
+
+  it("keeps only the latest alias and strips aliases in function arguments", () => {
+    const query = events.select(events.name.as("a").as("b"), lower(events.name.as("n")).as("low"));
+
+    expect(query.toSql().sql).toBe(
+      'select "events"."name" as "b", lower("events"."name") as "low" from "events"',
+    );
   });
 
   it("rejects an empty CASE expression", () => {

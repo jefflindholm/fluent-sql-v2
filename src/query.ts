@@ -6,6 +6,7 @@ import {
   AliasedExpression,
   RenderContext,
   StarSelector,
+  attachColumn,
   isColumn,
   unwrapAlias,
 } from "./expression";
@@ -167,7 +168,7 @@ export class SqlQuery<
 
   where(condition: SqlNode): SqlQuery<Row, NullableTables, JoinedTables> {
     this.assertComplete();
-    return this.clone({ wheres: [...this.state.wheres, condition] });
+    return this.clone({ wheres: [...this.state.wheres, unwrapAlias(condition)] });
   }
 
   innerJoin<Table extends TableSource>(
@@ -279,7 +280,7 @@ export class SqlQuery<
 
   having(condition: SqlNode): SqlQuery<Row, NullableTables, JoinedTables> {
     this.assertComplete();
-    return this.clone({ havings: [...this.state.havings, condition] });
+    return this.clone({ havings: [...this.state.havings, unwrapAlias(condition)] });
   }
 
   orderBy(
@@ -568,7 +569,7 @@ export class SubquerySource<Row = unknown, Alias extends string = string>
   ) {
     for (const projected of query.projectedColumns()) {
       const column = new SqlCol<unknown, string>(this, projected.name, projected.key);
-      (this as unknown as Record<string, unknown>)[projected.key] = column;
+      attachColumn(this, projected.key, column);
     }
   }
 

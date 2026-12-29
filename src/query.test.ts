@@ -220,6 +220,26 @@ describe("SqlQuery", () => {
     });
   });
 
+  it("interpolates expressions and subqueries in raw() and sql`` instead of binding them", () => {
+    const admin = userTypes.select(userTypes.id).where(userTypes.name.eq("admin"));
+
+    const query = users
+      .select(users.id)
+      .where(sql`${users.typeId} = ${admin}`)
+      .where(raw("name = ?", users.name))
+      .where(raw("type_id = ?", admin));
+
+    expect(query.toSql()).toEqual({
+      sql:
+        'select "users"."id" from "users" where "users"."type_id" = ' +
+        '(select "user_types"."id" from "user_types" where "user_types"."name" = :user_types_name) ' +
+        'and name = "users"."name" ' +
+        'and type_id = (select "user_types"."id" from "user_types" ' +
+        'where "user_types"."name" = :user_types_name_2)',
+      params: { user_types_name: "admin", user_types_name_2: "admin" },
+    });
+  });
+
   it("returns named parameters", () => {
     const query = users.select(users.id).where(users.id.eq(1));
     const result = query.toSql();
@@ -631,6 +651,21 @@ describe("subquery ergonomics", () => {
 
   it("rejects empty subquery aliases", () => {
     expect(() => users.select(users.id).as("")).toThrow(/alias must not be empty/);
+  });
+
+  it("rejects projected columns that conflict with subquery members or each other", () => {
+    expect(() => users.select(users.id.as("alias")).as("s")).toThrow(
+      /conflicts with a reserved property/,
+    );
+    expect(() => users.select(users.name.as("render")).as("s")).toThrow(
+      /conflicts with a reserved property/,
+    );
+    expect(() => users.select(users.id.as("x"), users.name.as("x")).as("s")).toThrow(
+      /conflicts with a reserved property/,
+    );
+    expect(() => users.select(count(users.id), count(users.id)).as("s")).toThrow(
+      /conflicts with a reserved property/,
+    );
   });
 });
 

@@ -1,5 +1,5 @@
 import { SqlBuildError } from "./errors";
-import { SqlExpression, StarSelector } from "./expression";
+import { SqlExpression, StarSelector, attachColumn } from "./expression";
 import type {
   ColumnRef,
   ComparisonValue,
@@ -23,19 +23,54 @@ export function col<T>(name?: string): ColumnDef<T> {
 
 export type ColumnDefs = Record<string, ColumnDef<unknown>>;
 
-/** Converts a camelCase key to snake_case at the type level. */
-export type SnakeCase<
+type CharKind<C extends string> = C extends
+  | "0"
+  | "1"
+  | "2"
+  | "3"
+  | "4"
+  | "5"
+  | "6"
+  | "7"
+  | "8"
+  | "9"
+  ? "digit"
+  : C extends Uppercase<C>
+    ? C extends Lowercase<C>
+      ? "other"
+      : "upper"
+    : C extends Lowercase<C>
+      ? "lower"
+      : "other";
+
+type SnakePrev = "start" | "upper" | "lower" | "digit" | "other";
+
+/**
+ * Whether a `_` goes before an uppercase character: after a lowercase letter
+ * or digit, or at the end of an acronym run followed by a lowercase letter
+ * (`URLValue` → `url_value`). Mirrors the runtime `snakeCase` exactly.
+ */
+type SnakeUnderscore<Prev extends SnakePrev, Rest extends string> = Prev extends "lower" | "digit"
+  ? "_"
+  : Prev extends "upper"
+    ? Rest extends `${infer Next}${string}`
+      ? CharKind<Next> extends "lower"
+        ? "_"
+        : ""
+      : ""
+    : "";
+
+type SnakeCaseImpl<
   S extends string,
-  First extends boolean = true,
+  Prev extends SnakePrev,
 > = S extends `${infer Head}${infer Rest}`
-  ? Head extends Uppercase<Head>
-    ? Head extends Lowercase<Head>
-      ? `${Head}${SnakeCase<Rest, false>}`
-      : First extends true
-        ? `${Lowercase<Head>}${SnakeCase<Rest, false>}`
-        : `_${Lowercase<Head>}${SnakeCase<Rest, false>}`
-    : `${Head}${SnakeCase<Rest, false>}`
+  ? CharKind<Head> extends "upper"
+    ? `${SnakeUnderscore<Prev, Rest>}${Lowercase<Head>}${SnakeCaseImpl<Rest, "upper">}`
+    : `${Head}${SnakeCaseImpl<Rest, CharKind<Head>>}`
   : S;
+
+/** Converts a camelCase key to snake_case at the type level (see `snakeCase`). */
+export type SnakeCase<S extends string> = SnakeCaseImpl<S, "start">;
 
 /** The row shape produced by a table's columns. */
 export type RowOf<C extends ColumnDefs> = {
@@ -116,8 +151,49 @@ export type RowFromItems<
   }[number]
 >;
 
+type CharCategory = "upper" | "lower" | "digit" | "other";
+
+function charCategory(char: string): CharCategory {
+  if (char >= "0" && char <= "9") {
+    return "digit";
+  }
+  if (char !== char.toLowerCase()) {
+    return "upper";
+  }
+  if (char !== char.toUpperCase()) {
+    return "lower";
+  }
+  return "other";
+}
+
+/**
+ * Converts a camelCase key to snake_case. An underscore is inserted before an
+ * uppercase letter that follows a lowercase letter or digit, or at the end of
+ * an acronym run followed by a lowercase letter, so `userID` → `user_id`,
+ * `URLValue` → `url_value`, and `ID` → `id`. Mirrors the type-level
+ * `SnakeCase` exactly.
+ */
 export function snakeCase(input: string): string {
-  return input.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  let result = "";
+  let prev: SnakePrev = "start";
+
+  for (let index = 0; index < input.length; index += 1) {
+    const char = input[index] as string;
+    const category = charCategory(char);
+    if (category === "upper") {
+      const next = index + 1 < input.length ? (input[index + 1] as string) : "";
+      const nextIsLower = next !== "" && charCategory(next) === "lower";
+      if (prev === "lower" || prev === "digit" || (prev === "upper" && nextIsLower)) {
+        result += "_";
+      }
+      result += char.toLowerCase();
+    } else {
+      result += char;
+    }
+    prev = category;
+  }
+
+  return result;
 }
 
 /** Orders columns alphabetically, but moves id-style columns for the table first. */
@@ -255,16 +331,16 @@ export class SqlTable<Row = Record<string, unknown>, Name extends string = strin
     const clone = new SqlTable<Row, Name>(this.#name, alias);
     for (const [key, column] of this.#columns) {
       const rebound = new SqlCol<unknown, string>(clone, column.name, key);
+      attachColumn(clone, key, rebound);
       clone.#columns.set(key, rebound);
-      (clone as unknown as Record<string, unknown>)[key] = rebound;
     }
     return clone as this;
   }
 
   /** @internal Attaches a column property to the table. */
   _defineColumn(key: string, column: SqlCol<unknown, string>): void {
+    attachColumn(this, key, column);
     this.#columns.set(key, column);
-    (this as unknown as Record<string, unknown>)[key] = column;
   }
 }
 

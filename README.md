@@ -69,6 +69,10 @@ const accounts = table("accounts", {
 });
 ```
 
+Acronym runs stay together and split before a trailing word, identically in the inferred row types and the rendered SQL: `userID` → `"user_id"`, `ID` → `"id"`, `URLValue` → `"url_value"`.
+
+Column keys become properties of the table object, so a key that would shadow an existing table member (`as`, `select`, `star`, `columns`, `toString`, …), an empty key, or — on a subquery used as a table source — a projected key that is duplicated or reserved (such as `alias` or `render`) throws `SqlBuildError` at definition time.
+
 ### Star selections
 
 `table.star` expands to every column of the table. It never renders `table.*`.
@@ -117,6 +121,13 @@ select "users"."name" as "userName", "users"."type_id" as "type" from "users"
 ```
 
 Repeated `select()` calls accumulate.
+
+Aliases are output-only: composing an aliased expression inside another one — a comparison, arithmetic, `over(...)`, a function argument, a `CASE` condition, or a `where`/`having` predicate — strips the alias instead of emitting it mid-expression. Applying `.as()` twice keeps only the latest alias.
+
+```ts
+users.select(users.id).where(users.name.as("n").eq("x"));
+// where "users"."name" = :users_name   (alias stripped; named after the column)
+```
 
 ### Filtering
 
@@ -619,9 +630,15 @@ users.select(users.id).removeColumn(users.name);
 
 raw("? = ?", 1);
 // SqlBuildError: raw() received 1 value(s) for 2 placeholder(s)
+
+table("bad", { as: col<number>() });
+// SqlBuildError: column "as" conflicts with a reserved property name
+
+users.select(users.id.as("alias")).as("recent");
+// SqlBuildError: column "alias" conflicts with a reserved property name
 ```
 
-Other validated cases include empty `using()`, empty `and()`/`or()` groups, empty CTE names, empty `distinctOn()`/`partitionBy()`, mismatched set-operation column counts, and negative `limit`/`offset`.
+Other validated cases include empty `using()`, empty `and()`/`or()` groups, empty CTE names, empty `distinctOn()`/`partitionBy()`, mismatched set-operation column counts, negative `limit`/`offset`, empty column keys, and duplicate projected columns on a subquery used as a table source.
 
 ## Raw SQL escape hatches
 
@@ -644,6 +661,23 @@ users
 ```
 
 `raw()` validates that every `?` has a matching value.
+
+Interpolated values follow one rule in both helpers (and in function arguments and comparison operands): expressions render as bare SQL with any alias stripped, queries render as parenthesized scalar subqueries, and plain values are bound as parameters — expression/query objects are never bound into `params`.
+
+```ts
+const admins = userTypes.select(userTypes.id).where(userTypes.name.eq("admin"));
+
+users
+  .select(users.id)
+  .where(sql`${users.typeId} = ${admins}`)
+  .where(raw("name = ?", users.name));
+```
+
+```sql
+select "users"."id" from "users"
+where "users"."type_id" = (select "user_types"."id" from "user_types" where "user_types"."name" = :user_types_name)
+and name = "users"."name"
+```
 
 ## Dialect seam
 
